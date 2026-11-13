@@ -20,6 +20,7 @@ from pathlib import Path
 import numpy as np
 
 from skills.base import BaseSkill
+from core.archive_enrichment import DEFAULT_TIER1_MODEL, TIER1_ARTIFACT_TYPE
 from core.context import _get_embedding_model
 from core.db import normalize_resident_id
 from core.journal_mirror import journal_memory_embedded_text
@@ -32,6 +33,16 @@ _LEGACY_SEARCH_STOP_WORDS = {
     "was", "for", "on", "with", "that", "this", "my", "we", "i",
     "about", "how", "what", "when", "where", "do", "did", "does",
 }
+
+# Tier 1 archive passages (local MiniLM exchange-chunk embeddings).
+# On the Mossling dogfood archive, on-topic passages scored 0.46-0.64 while
+# loosely related dialogue clustered at 0.35-0.40;
+# below this floor a "passage" is noise rather than recall.
+_LEGACY_PASSAGE_MIN_SCORE = 0.40
+# Keep one long conversation from crowding out every other passage.
+_LEGACY_PASSAGES_PER_SESSION = 2
+# Bounded re-ranking work when choosing a drill-down message inside a passage.
+_LEGACY_PASSAGE_RERANK_CHARS = 1000
 
 
 def _embedding_to_blob(vec) -> bytes | None:
@@ -72,6 +83,8 @@ class MemorySkill(BaseSkill):
         self.memory_dir.mkdir(parents=True, exist_ok=True)
         self._embedding_repair_failures: set[int] = set()
         self._warned_missing_embedding_model = False
+        # Normalized Tier 1 archive vectors, reloaded when the artifact set changes.
+        self._legacy_passage_cache: dict | None = None
 
         # Display names for conversation roles (companions, not assistants!)
         persona_name = config.get("_persona_name", "companion")
@@ -336,7 +349,9 @@ class MemorySkill(BaseSkill):
                             "Search the companion's conversation archive for specific "
                             "topics or keywords. Use this when you need to find something from the "
                             "original chat history — things discussed before joining Pulse. "
-                            "Combines exact message search with semantic conversation summaries."
+                            "Combines exact message search with passages and conversation "
+                            "summaries matched by meaning (once they are prepared), so "
+                            "describing a moment in your own words works too."
                         ),
                         "parameters": {
                             "type": "object",
@@ -1318,14 +1333,181 @@ class MemorySkill(BaseSkill):
                 limit = 10
 
             raw_rows = self._search_legacy_raw_rows(conn, query, limit)
+            passage_rows = self._search_legacy_passage_rows(conn, query, limit, raw_rows)
             rag_rows = (
                 self._search_legacy_rag_rows(conn, query, limit)
                 if self._legacy_has_summaries(conn)
                 else []
             )
-            return self._format_legacy_search(query, raw_rows, rag_rows, limit)
+            return self._format_legacy_search(
+                query, raw_rows, rag_rows, limit, passage_rows=passage_rows,
+            )
         finally:
             conn.close()
+
+    def _legacy_passage_vectors(self, conn: sqlite3.Connection
+                                ) -> tuple[np.ndarray, list[dict]] | None:
+        """Load completed Tier 1 segment vectors, cached until the set changes."""
+        try:
+            signature = conn.execute(
+                "SELECT COUNT(*), COALESCE(MAX(updated_at), '') "
+                "FROM legacy_enrichment_artifacts "
+                "WHERE artifact_type = ? AND status = 'completed' "
+                "AND hierarchy_level = 0 AND model = ?",
+                (TIER1_ARTIFACT_TYPE, DEFAULT_TIER1_MODEL),
+            ).fetchone()
+            db_file = conn.execute("PRAGMA database_list").fetchone()[2]
+        except sqlite3.Error:
+            return None  # archive predates enrichment: no Tier 1 table yet
+        if not signature or not signature[0]:
+            return None
+        cache_key = (str(db_file), int(signature[0]), str(signature[1]))
+        cached = self._legacy_passage_cache
+        if cached and cached["key"] == cache_key:
+            return cached["matrix"], cached["meta"]
+
+        rows = conn.execute(
+            "SELECT a.session_id, a.first_message_id, a.last_message_id, "
+            "a.artifact_embedding FROM legacy_enrichment_artifacts a "
+            "JOIN legacy_sessions s ON s.id = a.session_id "
+            "WHERE a.artifact_type = ? AND a.status = 'completed' "
+            "AND a.hierarchy_level = 0 AND a.model = ? "
+            "AND a.first_message_id IS NOT NULL AND a.last_message_id IS NOT NULL",
+            (TIER1_ARTIFACT_TYPE, DEFAULT_TIER1_MODEL),
+        ).fetchall()
+        vectors: list[np.ndarray] = []
+        meta: list[dict] = []
+        dim = None
+        for session_id, first_id, last_id, blob in rows:
+            vec = _blob_to_vec(blob)
+            if vec is None or not len(vec):
+                continue
+            if dim is None:
+                dim = len(vec)
+            if len(vec) != dim:
+                continue
+            norm = float(np.linalg.norm(vec))
+            if norm <= 0:
+                continue
+            vectors.append(vec / norm)
+            meta.append({
+                "session_id": str(session_id),
+                "first_message_id": int(first_id),
+                "last_message_id": int(last_id),
+            })
+        if not vectors:
+            return None
+        matrix = np.vstack(vectors).astype(np.float32)
+        self._legacy_passage_cache = {"key": cache_key, "matrix": matrix, "meta": meta}
+        return matrix, meta
+
+    def _search_legacy_passage_rows(self, conn: sqlite3.Connection, query: str,
+                                    limit: int, raw_rows: list[dict]
+                                    ) -> list[tuple[float, dict]]:
+        """Rank archive passages by meaning using the local Tier 1 embeddings.
+
+        Segments are scored individually and grouped into their parent
+        exchange chunk (best segment wins). Passages that already contain an
+        exact message hit are dropped: that hit points to the same place.
+        """
+        model = _get_embedding_model()
+        if model is None:
+            return []
+        loaded = self._legacy_passage_vectors(conn)
+        if not loaded:
+            return []
+        matrix, meta = loaded
+        try:
+            query_vec = np.asarray(
+                model.encode(query, normalize_embeddings=True), dtype=np.float32
+            )
+        except Exception as e:
+            logger.warning(f"Archive passage search could not embed the query: {e}")
+            return []
+        if query_vec.shape[-1] != matrix.shape[1]:
+            return []
+
+        scores = matrix @ query_vec
+        best: dict[tuple, float] = {}
+        for idx in np.flatnonzero(scores >= _LEGACY_PASSAGE_MIN_SCORE):
+            item = meta[int(idx)]
+            key = (item["session_id"], item["first_message_id"], item["last_message_id"])
+            score = float(scores[idx])
+            if score > best.get(key, -1.0):
+                best[key] = score
+        if not best:
+            return []
+
+        raw_ids = {int(row["id"]) for row in raw_rows}
+        claimed_ids: set[int] = set()
+        per_session: dict[str, int] = {}
+        passages: list[tuple[float, dict]] = []
+        for key, score in sorted(best.items(), key=lambda kv: kv[1], reverse=True):
+            session_id, first_id, last_id = key
+            if per_session.get(session_id, 0) >= _LEGACY_PASSAGES_PER_SESSION:
+                continue
+            # Chunks are planned in position order; resolve the span the same way.
+            messages = [dict(r) for r in conn.execute(
+                "SELECT lm.id, lm.source_message_id, lm.session_id, lm.role, "
+                "lm.content, lm.timestamp, ls.title AS session_title, "
+                "ls.created_at AS session_created_at "
+                "FROM legacy_messages lm "
+                "LEFT JOIN legacy_sessions ls ON ls.id = lm.session_id "
+                "WHERE lm.session_id = ? AND lm.position BETWEEN "
+                "(SELECT position FROM legacy_messages WHERE id = ?) AND "
+                "(SELECT position FROM legacy_messages WHERE id = ?) "
+                "AND lm.role IN ('user', 'assistant') "
+                "AND COALESCE(lm.attachment_placeholder, 0) = 0 "
+                "ORDER BY lm.position, lm.id",
+                (session_id, first_id, last_id),
+            ).fetchall() if str(r["content"] or "").strip()]
+            if not messages:
+                continue  # source messages are gone; the artifact is stale
+            span_ids = {int(m["id"]) for m in messages}
+            # An exact hit already points here, and overlapping spans (e.g.
+            # artifacts from an older chunk plan) are the same passage.
+            if span_ids & raw_ids or span_ids & claimed_ids:
+                continue
+            claimed_ids |= span_ids
+            per_session[session_id] = per_session.get(session_id, 0) + 1
+            passages.append((score, {
+                "session_id": session_id,
+                "first_message_id": first_id,
+                "last_message_id": last_id,
+                "messages": messages,
+                "anchor": messages[0],
+            }))
+            if len(passages) >= limit:
+                break
+
+        self._choose_passage_anchors(model, query_vec, passages)
+        return passages
+
+    def _choose_passage_anchors(self, model, query_vec: np.ndarray,
+                                passages: list[tuple[float, dict]]) -> None:
+        """Point each passage at its message closest in meaning to the query."""
+        candidates = [
+            (p_index, message)
+            for p_index, (_, passage) in enumerate(passages)
+            for message in passage["messages"]
+        ]
+        if not candidates or all(len(p["messages"]) == 1 for _, p in passages):
+            return
+        try:
+            vectors = np.asarray(model.encode(
+                [m["content"][:_LEGACY_PASSAGE_RERANK_CHARS] for _, m in candidates],
+                normalize_embeddings=True,
+            ), dtype=np.float32)
+        except Exception as e:
+            logger.debug(f"Archive passage anchor re-rank skipped: {e}")
+            return
+        if vectors.ndim != 2 or vectors.shape[1] != query_vec.shape[-1]:
+            return
+        best_scores: dict[int, float] = {}
+        for (p_index, message), score in zip(candidates, vectors @ query_vec):
+            if float(score) > best_scores.get(p_index, -2.0):
+                best_scores[p_index] = float(score)
+                passages[p_index][1]["anchor"] = message
 
     def _search_legacy_rag_rows(self, conn: sqlite3.Connection, query: str,
                                 limit: int) -> list[tuple[float, dict]]:
@@ -1498,25 +1680,46 @@ class MemorySkill(BaseSkill):
 
     def _format_legacy_search(self, query: str, raw_rows: list[dict],
                               rag_rows: list[tuple[float, dict]],
-                              limit: int) -> str:
-        """Merge exact-message and summary results without hiding either layer."""
-        if not raw_rows and not rag_rows:
+                              limit: int,
+                              passage_rows: list[tuple[float, dict]] | None = None) -> str:
+        """Merge exact-message, passage, and summary results without hiding a layer."""
+        passage_rows = passage_rows or []
+        if not raw_rows and not rag_rows and not passage_rows:
             return f"No archived messages or conversations found matching '{query}'."
 
         # Raw hits answer exact questions best, while reserving room for semantic
-        # discovery when both layers have useful results.
-        raw_quota = limit
-        if raw_rows and rag_rows:
-            raw_quota = max(1, (limit + 1) // 2)
-        selected_raw = raw_rows[:raw_quota]
-        selected_rag = rag_rows[:max(0, limit - len(selected_raw))]
-        if len(selected_raw) + len(selected_rag) < limit:
-            remaining = limit - len(selected_raw) - len(selected_rag)
-            selected_raw.extend(raw_rows[len(selected_raw):len(selected_raw) + remaining])
+        # discovery (Tier 1 passages first, then legacy summaries) when other
+        # layers have useful results. Unused room flows back to any layer.
+        layers = [raw_rows, passage_rows, rag_rows]
+        quotas = [0, 0, 0]
+        if passage_rows or rag_rows:
+            quotas[0] = max(1, (limit + 1) // 2) if raw_rows else 0
+            semantic_room = limit - quotas[0]
+            if passage_rows and rag_rows:
+                quotas[1] = (semantic_room + 1) // 2
+                quotas[2] = semantic_room - quotas[1]
+            elif passage_rows:
+                quotas[1] = semantic_room
+            else:
+                quotas[2] = semantic_room
+        else:
+            quotas[0] = limit
+        taken = [min(q, len(layer)) for q, layer in zip(quotas, layers)]
+        spare = limit - sum(taken)
+        for i, layer in enumerate(layers):
+            extra = min(spare, len(layer) - taken[i])
+            taken[i] += extra
+            spare -= extra
+        selected_raw = raw_rows[:taken[0]]
+        selected_passages = passage_rows[:taken[1]]
+        selected_rag = rag_rows[:taken[2]]
 
+        counts = [f"{len(selected_raw)} matching archived message(s)"]
+        if selected_passages:
+            counts.append(f"{len(selected_passages)} related passage(s)")
+        counts.append(f"{len(selected_rag)} related conversation(s)")
         lines = [
-            f"Found {len(selected_raw)} matching archived message(s) and "
-            f"{len(selected_rag)} related conversation(s) for '{query}':"
+            f"Found {', '.join(counts[:-1])} and {counts[-1]} for '{query}':"
         ]
         if selected_raw:
             lines.append("\nExact or partial message matches:")
@@ -1532,6 +1735,26 @@ class MemorySkill(BaseSkill):
                 lines.append(
                     f"[{id_label}] [{timestamp}] {role} in '{title}': {preview}"
                 )
+
+        if selected_passages:
+            lines.append("\nRelated passages (matched by meaning):")
+        for score, passage in selected_passages:
+            anchor = passage["anchor"]
+            title = anchor.get("session_title") or "Chat"
+            date = (
+                anchor.get("timestamp") or anchor.get("session_created_at") or "unknown"
+            )
+            role = self._role_display.get(anchor["role"], anchor["role"].upper())
+            preview = self._legacy_message_preview(anchor["content"] or "", query)
+            span = len(passage["messages"])
+            lines.append(
+                f"\n🔎 [{date}] \"{title}\" (relevance: {int(score * 100)}%, "
+                f"{span} message{'s' if span != 1 else ''})"
+            )
+            lines.append(f"   {role}: {preview}")
+            lines.append(
+                f"   → Expand with: get_legacy_context(message_id={anchor['id']})"
+            )
 
         if selected_rag:
             lines.append("\nRelated conversation summaries:")

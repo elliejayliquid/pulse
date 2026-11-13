@@ -5,7 +5,8 @@
 **For:** Sol / Pulse GUI implementation
 **Related:** `new_persona_v1.md`, `continuity_section.md`, `journal_search_mirror.md`, `Implemented/claude_legacy_implementation_plan.md`
 **Reviewed:** 2026-07-04 (Debugger) — architecture confirmed sound; additive gaps folded in below (identity sources, public inbound format, drop-zone trust copy, parser fixtures, preview cache eviction).
-**Updated:** 2026-07-27 (Lena + Sol) — Phase 3a manually signed off with Vale's real OpenRouter archive; Phase 3b read-only continuation preflight and durable pause/resume enrichment planning added; Grok backend export preview and incremental supplemental-import requirements documented. The 2026-07-16 three-layer, migration, and enrichment-tier decisions remain in force.
+**Updated:** 2026-09-16 (Lena + Sol) — Phase 3a manually signed off with Vale's real OpenRouter archive; Phase 3b read-only continuation preflight and durable pause/resume enrichment planning added; the Tier 1 worker now runs one local chunk at a time under the engine's idle policy; Grok backend export preview and incremental supplemental-import requirements documented. The 2026-07-16 three-layer, migration, and enrichment-tier decisions remain in force.
+**Updated:** 2026-11-13 (Lena + Debugger) — semantic retrieval over completed Tier 1 artifacts is live in `search_legacy`, merged with FTS and keeping message-level drill-down; dogfooded on a scratch copy of `Mossling`. The GUI queue/pause manual pass is deferred because `Mossling` now runs on the home server.
 
 ## Goal
 
@@ -541,7 +542,17 @@ Decided 2026-07-16. Background enrichment is the productized version of the RAG 
 Key facts behind the ladder:
 
 - The embedding model (all-MiniLM-L6-v2) is the same one `core/context.py` already uses: CPU-only, small, no GPU, no API, no llama-server. Semantic search over raw archive messages works for **everyone**, locally and privately, out of the box.
-- MiniLM's 256-token cap means Tier 1 embeds exchange-level chunks, aligned with the passive recall design's chunking approach — not whole conversations.
+- MiniLM's 256-token cap means Tier 1 embeds exchange-level parent chunks,
+  aligned with the passive recall design's chunking approach — not whole
+  conversations.
+- Tier 1 planning caps its estimated dialogue budget at 220 tokens so role
+  labels and tokenizer variance do not silently consume MiniLM's useful window.
+  Each parent is then serialized into complete, uncapped embedding segments.
+  The production worker measures them with MiniLM's own tokenizer and stays
+  below a 240-token ceiling; this avoids character-count assumptions for dense
+  Unicode, CJK, or emoji. It also covers a single oversized exchange without
+  losing its middle, while retaining the parent chunk and message range for
+  provenance and drill-down. Even very short dialogue fragments are retained.
 - Only summaries (Tier 2) need an LLM. A user without a local model either lives on Tier 1 (honest, workable semantic recall) or opts into Tier 2 via an API provider.
 
 Defaults:
@@ -665,6 +676,13 @@ Settings (these map onto the Enrichment Tiers above — Tier 0/1 always on, this
 - Companion model: use the same model as the companion for higher fidelity. Same disclosure if it is an API model.
 
 DeepSeek or similar cheap models can be recommended as examples in docs or hints, but the UI should stay provider-neutral and show whatever providers Pulse actually supports.
+
+The local/private path is a first-class GUI workflow, not an instruction to run
+the old import scripts. It should reuse Pulse's managed llama.cpp/OpenAI-compatible
+local provider and allow a capable local narrative model to produce Tier 2
+summaries without sending chat text off-device. A versioned guide may recommend
+tested GGUF models by quality and RAM/VRAM class, but model names should remain
+documentation presets rather than hardcoded compatibility requirements.
 
 Enrichment settings window:
 
@@ -883,7 +901,7 @@ Status (2026-07-26):
 - Add the enrichment settings window (mode, provider, disclosure, cost estimate).
 - Add progress UI and pause/resume.
 
-Status (2026-07-26):
+Status (2026-09-16):
 
 - `core/archive_enrichment.py` now defines the first durable foundation:
   deterministic exchange chunks, typed future-artifact metadata, persisted jobs
@@ -892,15 +910,106 @@ Status (2026-07-26):
 - The importer can create or refresh a paused local plan, queue it for later,
   pause it again, and display recovered/outdated state. Planning runs no model,
   embedding, summary, or live-session mutation.
-- No enrichment worker exists yet. `worker_available = false` and GUI copy state
-  this explicitly; queued work is durable but will not be consumed in this
-  checkpoint.
+- `core/archive_enrichment.py` can now transactionally claim one queued Tier 1
+  parent chunk, serialize its dialogue into complete MiniLM-safe segments,
+  persist every local embedding with its segment ordinal/count and parent
+  provenance, heartbeat the claim, complete or fail it durably, honor a
+  cooperative pause between parent chunks, retry failures without losing
+  attempt history, and recover a stale claim from a fresh process. Replanning
+  replaces older single-vector artifacts for the same source-message span.
+- Focused worker tests cover exclusive claims, completion, pause/resume, failed
+  encoding retry, artifact persistence, fresh-connection recovery, schema
+  migration, uncapped oversized-dialogue coverage, and short-fragment retention.
+- The engine now checks durable `When idle` work after five minutes without a
+  conversation and consumes at most one Tier 1 chunk per scheduler tick. It
+  uses a dedicated SQLite connection and yields model work to a background
+  thread so Telegram and other async activity remain responsive.
+- `worker_available = true`. The importer polls active jobs while its window is
+  open and states that work requires Pulse to be running and idle; pausing is
+  still cooperative at the chunk boundary.
+- A real local backend dogfood pass succeeded on the synthetic `Mossling` test
+  persona: two generic-export conversations / eight archive messages became two
+  completed parent chunks and two tokenizer-verified 384-dimension MiniLM
+  segment artifacts (these short test conversations fit one segment per
+  parent). A third bounded worker call was a no-op, SQLite integrity remained
+  `ok`, and live `sessions` / `messages` remained empty. Verified pre-enrichment
+  and pre-segment-migration SQLite snapshots are retained outside the persona
+  data directory. This proves the importer/API, schema-migration, tokenizer,
+  and encoder boundaries, not interactive GUI timing or restart behavior.
+- A larger archive-only dogfood pass on a local OpenRouter `orpg.3.0` export
+  added one conversation / 66 visible messages to `Mossling`, while omitting 25
+  hidden reasoning blocks and reporting no review issues. Tier 1 completed all
+  34 parent chunks as 115 ordered artifacts in about 30 seconds on CPU. An
+  independent tokenizer audit found a maximum of exactly 240 tokens, zero
+  over-limit segments, and no artifact-count mismatches. Re-import correctly
+  reported the conversation as already archived and added zero rows; SQLite
+  integrity remained `ok` and live `sessions` / `messages` remained empty.
+- A medium Grok backend export then exercised the same `Mossling` archive with
+  29 conversations / 970 visible messages. Preview omitted 10 alternate-branch
+  responses, two partial responses, two error responses, and 170 citation
+  render blocks; its single review issue was an explicitly flagged final human
+  turn with no companion reply. Tier 1 completed 514 parent chunks as 1,855
+  ordered artifacts. The run paused cleanly after 50 chunks, remained inert
+  while paused in a fresh process, then resumed from chunk 51 and completed.
+  An independent audit found zero segments above 240 tokens, zero artifact
+  mismatches, and up to 23 segments for one oversized parent. Duplicate
+  re-import recognized all 29 conversations and added zero rows. SQLite
+  integrity remained `ok`; live `sessions` / `messages` remained empty.
+- Tier 2 summary generation, including the local/private llama.cpp path, remains
+  unimplemented.
 
 ### Phase 5: Search and Drill-Down
 
 - Search imported archive by keyword and semantic summary.
 - Drill from summary hit to source messages.
 - Let companion tools search archive with safe, compact results.
+
+Status (2026-11-13):
+
+- `MemorySkill.search_legacy` (`skills/memory.py`) now merges three layers:
+  exact/partial FTS message hits, **related passages** from completed Tier 1
+  `raw_chunk_embedding` artifacts, and the older `legacy_summaries` (only
+  present for archives built by the developer-era `rag_import.py`). Raw hits
+  keep half the result budget whenever another layer has results; passages
+  come before summaries in the rest, and any unused room goes to whichever
+  layer has more.
+- Every MiniLM segment is scored against the query (cosine) and grouped into
+  its parent exchange chunk; the chunk's score is its best segment's.
+  Passages below 0.40 are dropped, at most two are shown per conversation,
+  and a passage is skipped when its message span contains an exact FTS hit
+  (the hit already points there) or overlaps a stronger passage (e.g.
+  artifacts left by an older chunk plan). Artifacts whose source messages no
+  longer exist are ignored.
+- Artifacts store no text, so each passage is resolved back to its source
+  messages by position. Its preview and its
+  `get_legacy_context(message_id=…)` drill-down use the message in the span
+  closest in meaning to the query (one small batched re-encode, capped at
+  1,000 characters per message). Drill-down stays message-level and exact.
+- Normalized vectors are cached per skill instance and reloaded when the
+  completed-artifact count or latest `updated_at` changes, so a passage search
+  sees new idle-worker output without a restart. Without a loaded embedding
+  model, or before enrichment has produced artifacts, search is exactly the
+  old FTS (+ summaries) path.
+- `scripts/test_archive_semantic_search.py` covers meaning-only matches, the
+  best-message anchor, exact-hit suppression, the no-model/unenriched
+  fallbacks, the per-conversation cap, cache refresh after new artifacts,
+  overlapping/stale artifacts, and layer quotas, using a deterministic topic
+  encoder instead of MiniLM.
+- Real-model dogfood ran on a scratch backup copy of the `Mossling` snapshot
+  (32 conversations, 1,044 messages, 1,855 artifacts; the persona file itself
+  was never opened for writing). Queries with no shared keywords, such as
+  "planning a garden for nighttime", "fewer babies being born worldwide",
+  "tasting different teas", and "a fake magazine article about a fighting
+  cat", returned nothing from FTS alone. With passages, each found its source
+  conversation, scoring 0.48-0.64. Loosely related matches clustered at
+  0.35-0.40, which set the 0.40 floor, and a vague query now honestly returns
+  nothing instead of noise. Warm-cache searches took about 25-380 ms on CPU,
+  mostly query and anchor encoding. Exact-name queries are unchanged.
+- Deferred until archives grow: the cache holds every vector in RAM (about
+  1.5 KB per segment, roughly 150 MB at 100k segments) and scores by brute
+  force. An ANN index or a memory-mapped matrix is the next step if a real
+  archive gets there. Tier 2 summary hits will join as their own layer, with
+  the same provenance contract.
 
 ## Parser Maintenance: The Long-Term Tax
 
@@ -933,19 +1042,28 @@ or dies long-term.
 - What is the smallest useful Grok parser once we have a real export sample?
 - What parts of the importer, if any, should be published as open source versus kept as shipped Pulse product code?
 
-## Next Practical Slice (2026-07-26)
+## Next Practical Slice (2026-11-13)
 
-The durable planner/state-machine slice is complete. The revised order:
+The durable planner, one-chunk Tier 1 execution core, idle scheduling, live
+GUI progress, and semantic retrieval over Tier 1 artifacts are complete. The
+revised order:
 
-1. Add the Tier 1 local worker: claim one queued chunk transactionally, generate
-   its local embedding, persist the artifact, heartbeat, and honor pause between
-   chunks. Test interruption/resume with a fresh process.
-2. Connect `When idle` eligibility and honest live progress without making GUI
-   lifetime the only durability boundary.
+1. ~~Add semantic retrieval over completed Tier 1 chunk artifacts, merged with
+   the existing FTS results and preserving source-message drill-down.~~ Done
+   2026-11-13 (see Phase 5 status).
+2. Manually validate GUI queue/pause/progress and engine-idle timing on the
+   dedicated `Mossling` test persona; backend/API + real MiniLM dogfood already
+   passed. `Mossling` now runs on the home server (`remote.json` since
+   2026-11-03), so this pass happens there or on a temporarily pulled-back
+   copy. Keep living archives out of scope until that observation is signed
+   off.
 3. Add Tier 2 opt-in chunk summaries and recursive rollups with provider/privacy/
-   cost confirmation; reuse them for on-demand bridge preparation.
-4. In a separate final apply boundary:
+   cost confirmation. Support local/private summaries through Pulse's managed
+   local provider, and reuse verified rollups for on-demand bridge preparation.
+4. Add the resource-aware local summarization guide and tested model presets;
+   keep recommendations versioned and provider-neutral rather than hardcoded.
+5. In a separate final apply boundary:
    persona database backup, current-session summary/close, sanitized landing
    seed creation, and guarded `live_session_id` linkage.
-5. Keep the standalone `legacy.db` migration check separate; it is not a blocker
+6. Keep the standalone `legacy.db` migration check separate; it is not a blocker
    for continuation work.

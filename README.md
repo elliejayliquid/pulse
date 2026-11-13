@@ -375,9 +375,10 @@ Original JSON files are kept as backups — they're not deleted.
 Bring your conversation history with you. Pulse can import conversations from previous AI providers so your companion can search and reference things you discussed before they existed.
 
 > **Importer status:** The GUI workflow is usable now for preview, saved review,
-> curation, archive-only import, and resumable local Tier 1 embeddings. It is
-> still under active development; live continuation and optional Tier 2 summary
-> enrichment are review/planning surfaces, not completed apply/worker flows yet.
+> curation, archive-only import, resumable local Tier 1 embeddings, and semantic
+> archive search over them. It is still under active development; live
+> continuation and optional Tier 2 summary enrichment are review/planning
+> surfaces, not completed apply/worker flows yet.
 
 **Available now:**
 
@@ -394,10 +395,15 @@ Bring your conversation history with you. Pulse can import conversations from pr
 - Search archived history immediately through full-text/archive tools. An
   archive-only import with no continuation selected is a complete supported
   outcome.
-- Queue and persist private local embeddings for the upcoming semantic archive
-  search. While Pulse is running and the companion has been idle for a few
-  minutes, it processes one durable exchange chunk at a time with pause, retry,
-  and restart recovery.
+- Queue and persist private local embeddings of the archive. While Pulse is
+  running and the companion has been idle for a few minutes, it processes one
+  durable exchange chunk at a time with pause, retry, and restart recovery.
+- Search the archive by meaning as well as by words: once a conversation's
+  embeddings are ready, `search_legacy` adds **related passages** next to the
+  exact message matches, so describing a moment ("planning a garden for
+  nighttime") finds it even when no keyword matches. Each passage points at
+  the most relevant source message for `get_legacy_context` drill-down.
+  Everything runs locally on CPU; nothing leaves the machine.
 - Remove an archived conversation while it is still archive-only. Once a future
   live continuation is linked, Pulse refuses that narrow removal path rather
   than silently breaking provenance.
@@ -407,7 +413,6 @@ Bring your conversation history with you. Pulse can import conversations from pr
 - Applying the reviewed continuation plan to create a live landing session.
 - Optional Tier 2 local/API summaries, recursive rollups, provider/privacy
   confirmation, and model guidance for narrative-quality local summarization.
-- Semantic retrieval over the prepared Tier 1 archive embeddings.
 - Incremental re-import with explicit overlap diffs and artifact reuse.
 - More real-export fixtures and source-specific handling as provider formats
   evolve; Gemini does not yet have a dedicated parser.
