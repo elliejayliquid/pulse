@@ -980,6 +980,18 @@ Status (2026-11-13):
   (the hit already points there) or overlaps a stronger passage (e.g.
   artifacts left by an older chunk plan). Artifacts whose source messages no
   longer exist are ignored.
+- A small recency tiebreak orders passages that clear the floor:
+  `rank = cosine + 0.03 × 0.5^(age / 180 days)`. Age is measured from the
+  archive's newest passage, not from today, because a whole imported archive
+  is old; its latest chats sit closest to where the relationship left off.
+  The floor and the displayed relevance stay pure meaning, so recency never
+  pulls a weak match in, and a clearly stronger old memory still wins. On the
+  `Mossling` copy, the bonus only swapped passages within 1-2 points of each
+  other.
+- Known gap (not recency): a generic "the first time we said hello" query does
+  not surface the archive's actual first conversation, because MiniLM matches
+  it to warmer later chats. Tier 2 conversation summaries are the expected
+  fix.
 - Artifacts store no text, so each passage is resolved back to its source
   messages by position. Its preview and its
   `get_legacy_context(message_id=…)` drill-down use the message in the span
@@ -994,7 +1006,8 @@ Status (2026-11-13):
   best-message anchor, exact-hit suppression, the no-model/unenriched
   fallbacks, the per-conversation cap, cache refresh after new artifacts,
   overlapping/stale artifacts, and layer quotas, using a deterministic topic
-  encoder instead of MiniLM.
+  encoder instead of MiniLM, plus the recency tiebreak (near-ties go to the
+  newer chat, stronger old memories still win) and archive timestamp parsing.
 - Real-model dogfood ran on a scratch backup copy of the `Mossling` snapshot
   (32 conversations, 1,044 messages, 1,855 artifacts; the persona file itself
   was never opened for writing). Queries with no shared keywords, such as

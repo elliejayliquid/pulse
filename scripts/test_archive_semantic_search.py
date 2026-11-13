@@ -21,7 +21,7 @@ sys.path.append(os.getcwd())
 from core.archive_enrichment import plan_archive_enrichment, run_one_tier1_enrichment_chunk
 from core.db import PulseDatabase
 from core.legacy_archive import ensure_legacy_archive_tables
-from skills.memory import MemorySkill
+from skills.memory import MemorySkill, _parse_archive_time
 
 _TOPICS = {
     "garden": {"moss", "fern", "ferns", "garden", "soil", "seedling", "seedlings",
@@ -58,18 +58,19 @@ class TopicModel:
         return np.vstack([self._one(t) for t in texts])
 
 
-def _add_session(conn, session_id: str, title: str, messages: list[tuple[str, str]]) -> list[int]:
+def _add_session(conn, session_id: str, title: str, messages: list[tuple[str, str]],
+                 day: str = "2025-05-01") -> list[int]:
     conn.execute(
         "INSERT INTO legacy_sessions(id, source, source_conversation_id, title, "
         "created_at, message_count) VALUES (?, 'test', ?, ?, ?, ?)",
-        (session_id, session_id, title, "2025-05-01T10:00:00", len(messages)),
+        (session_id, session_id, title, f"{day}T10:00:00", len(messages)),
     )
     ids = []
     for position, (role, content) in enumerate(messages):
         ids.append(conn.execute(
             "INSERT INTO legacy_messages(session_id, position, role, content, timestamp) "
             "VALUES (?, ?, ?, ?, ?)",
-            (session_id, position, role, content, f"2025-05-01 10:{position:02d}"),
+            (session_id, position, role, content, f"{day} 10:{position:02d}"),
         ).lastrowid)
     return ids
 
@@ -284,6 +285,53 @@ def test_layer_quotas_respect_limit() -> None:
     assert only_passages.count("🔎 [") == 3
 
 
+def test_recency_breaks_near_ties_but_strong_old_memories_win() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        db_path = root / "mossling.db"
+        db = PulseDatabase(db_path)
+        try:
+            ensure_legacy_archive_tables(db.conn)
+            same = [("user", f"Our moss and fern seedlings {FILLER}"),
+                    ("assistant", f"They love damp soil {FILLER}")]
+            _add_session(db.conn, "s-old-tie", "Old tie", same, day="2024-03-01")
+            _add_session(db.conn, "s-new-tie", "New tie", same, day="2025-03-01")
+            # The oldest chat is a pure garden memory; the newest only partly.
+            _add_session(db.conn, "s-first", "First garden", [
+                ("user", f"moss fern soil seedling sprout {FILLER}"),
+                ("assistant", f"green moss fern soil {FILLER}"),
+            ], day="2023-01-01")
+            _add_session(db.conn, "s-mixed", "Mixed night", [
+                ("user", f"moss under the stars {FILLER}"),
+                ("assistant", f"fern by the telescope {FILLER}"),
+            ], day="2025-06-01")
+            db.conn.commit()
+            model = TopicModel()
+            _enrich(db_path, model)
+            memory = _skill(db, root)
+            with patch("skills.memory._get_embedding_model", return_value=model):
+                result = memory.execute("search_legacy", {"query": "green growing", "limit": 10})
+            # Identical meaning: the newer conversation comes first.
+            assert result.index('"New tie"') < result.index('"Old tie"'), result
+            # A clearly stronger old memory still outranks a weaker recent one.
+            assert result.index('"First garden"') < result.index('"Mixed night"'), result
+            # Displayed relevance stays pure meaning, without the bonus.
+            tie_scores = re.findall(r'"(?:New|Old) tie" \(relevance: (\d+)%', result)
+            assert len(tie_scores) == 2 and tie_scores[0] == tie_scores[1], result
+        finally:
+            db.close()
+
+
+def test_parse_archive_time_formats() -> None:
+    assert _parse_archive_time("2025-05-01 10:02").isoformat() == "2025-05-01T10:02:00"
+    assert _parse_archive_time("2025-05-01T10:00:00Z").isoformat() == "2025-05-01T10:00:00"
+    assert _parse_archive_time("2025-05-01T12:00:00+02:00").isoformat() == "2025-05-01T10:00:00"
+    assert _parse_archive_time("1746093600").isoformat() == "2025-05-01T10:00:00"
+    assert _parse_archive_time("1746093600000").isoformat() == "2025-05-01T10:00:00"
+    assert _parse_archive_time("") is None
+    assert _parse_archive_time("yesterday-ish") is None
+
+
 if __name__ == "__main__":
     test_meaning_match_without_shared_keywords_and_best_message_anchor()
     test_exact_hit_suppresses_duplicate_passage()
@@ -292,4 +340,6 @@ if __name__ == "__main__":
     test_per_session_cap_and_cache_refresh_after_new_artifacts()
     test_overlapping_and_stale_artifacts_are_not_shown()
     test_layer_quotas_respect_limit()
+    test_recency_breaks_near_ties_but_strong_old_memories_win()
+    test_parse_archive_time_formats()
     print("[OK] archive semantic search")

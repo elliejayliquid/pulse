@@ -14,7 +14,7 @@ import logging
 import re
 import sqlite3
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -43,6 +43,31 @@ _LEGACY_PASSAGE_MIN_SCORE = 0.40
 _LEGACY_PASSAGES_PER_SESSION = 2
 # Bounded re-ranking work when choosing a drill-down message inside a passage.
 _LEGACY_PASSAGE_RERANK_CHARS = 1000
+# Recency tiebreak: at most +0.03 for the archive's newest passage, halving
+# every 180 days back. On-topic passages differ by far more than that, so a
+# strong old memory (a "first time") still outranks a so-so recent one; only
+# near-ties tip toward where the relationship left off.
+_LEGACY_PASSAGE_RECENCY_BONUS = 0.03
+_LEGACY_PASSAGE_RECENCY_HALF_LIFE_DAYS = 180.0
+
+
+def _parse_archive_time(value) -> datetime | None:
+    """Parse an archive timestamp (ISO, 'YYYY-MM-DD HH:MM', or epoch) as naive UTC."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        if re.fullmatch(r"\d{9,13}(\.\d+)?", text):
+            seconds = float(text)
+            if seconds > 1e11:  # milliseconds
+                seconds /= 1000
+            return datetime.fromtimestamp(seconds, tz=timezone.utc).replace(tzinfo=None)
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (ValueError, OverflowError, OSError):
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
 
 
 def _embedding_to_blob(vec) -> bytes | None:
@@ -1368,8 +1393,10 @@ class MemorySkill(BaseSkill):
 
         rows = conn.execute(
             "SELECT a.session_id, a.first_message_id, a.last_message_id, "
-            "a.artifact_embedding FROM legacy_enrichment_artifacts a "
+            "a.artifact_embedding, COALESCE(NULLIF(lm.timestamp, ''), s.created_at) "
+            "FROM legacy_enrichment_artifacts a "
             "JOIN legacy_sessions s ON s.id = a.session_id "
+            "LEFT JOIN legacy_messages lm ON lm.id = a.first_message_id "
             "WHERE a.artifact_type = ? AND a.status = 'completed' "
             "AND a.hierarchy_level = 0 AND a.model = ? "
             "AND a.first_message_id IS NOT NULL AND a.last_message_id IS NOT NULL",
@@ -1378,7 +1405,7 @@ class MemorySkill(BaseSkill):
         vectors: list[np.ndarray] = []
         meta: list[dict] = []
         dim = None
-        for session_id, first_id, last_id, blob in rows:
+        for session_id, first_id, last_id, blob, when in rows:
             vec = _blob_to_vec(blob)
             if vec is None or not len(vec):
                 continue
@@ -1394,9 +1421,24 @@ class MemorySkill(BaseSkill):
                 "session_id": str(session_id),
                 "first_message_id": int(first_id),
                 "last_message_id": int(last_id),
+                "when": _parse_archive_time(when),
             })
         if not vectors:
             return None
+        # Recency is measured against the archive's newest passage, not today:
+        # an imported archive is all "old", but its latest chats sit closest
+        # to where the relationship left off.
+        dated = [m["when"] for m in meta if m["when"] is not None]
+        newest = max(dated) if dated else None
+        for m in meta:
+            when = m.pop("when")
+            if newest is None:
+                m["recency"] = 0.0
+            elif when is None:
+                m["recency"] = 0.5
+            else:
+                age_days = max(0.0, (newest - when).total_seconds() / 86400)
+                m["recency"] = 0.5 ** (age_days / _LEGACY_PASSAGE_RECENCY_HALF_LIFE_DAYS)
         matrix = np.vstack(vectors).astype(np.float32)
         self._legacy_passage_cache = {"key": cache_key, "matrix": matrix, "meta": meta}
         return matrix, meta
@@ -1428,13 +1470,16 @@ class MemorySkill(BaseSkill):
             return []
 
         scores = matrix @ query_vec
-        best: dict[tuple, float] = {}
+        # The floor is on meaning alone; recency only reorders passages that
+        # already qualified, so it can never pull a weak match in.
+        best: dict[tuple, tuple[float, float]] = {}
         for idx in np.flatnonzero(scores >= _LEGACY_PASSAGE_MIN_SCORE):
             item = meta[int(idx)]
             key = (item["session_id"], item["first_message_id"], item["last_message_id"])
             score = float(scores[idx])
-            if score > best.get(key, -1.0):
-                best[key] = score
+            rank = score + _LEGACY_PASSAGE_RECENCY_BONUS * item["recency"]
+            if key not in best or rank > best[key][0]:
+                best[key] = (rank, score)
         if not best:
             return []
 
@@ -1442,7 +1487,7 @@ class MemorySkill(BaseSkill):
         claimed_ids: set[int] = set()
         per_session: dict[str, int] = {}
         passages: list[tuple[float, dict]] = []
-        for key, score in sorted(best.items(), key=lambda kv: kv[1], reverse=True):
+        for key, (_, score) in sorted(best.items(), key=lambda kv: kv[1][0], reverse=True):
             session_id, first_id, last_id = key
             if per_session.get(session_id, 0) >= _LEGACY_PASSAGES_PER_SESSION:
                 continue
