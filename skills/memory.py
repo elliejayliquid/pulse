@@ -21,6 +21,7 @@ import numpy as np
 
 from skills.base import BaseSkill
 from core.archive_enrichment import DEFAULT_TIER1_MODEL, TIER1_ARTIFACT_TYPE
+from core.archive_summaries import CHUNK_SUMMARY_TYPE, ROLLUP_SUMMARY_TYPE, note_segments
 from core.context import _get_embedding_model
 from core.db import normalize_resident_id
 from core.journal_mirror import journal_memory_embedded_text
@@ -49,6 +50,9 @@ _LEGACY_PASSAGE_RERANK_CHARS = 1000
 # near-ties tip toward where the relationship left off.
 _LEGACY_PASSAGE_RECENCY_BONUS = 0.03
 _LEGACY_PASSAGE_RECENCY_HALF_LIFE_DAYS = 180.0
+# Tier 2 archive notes (LLM summaries, embedded locally). Starts at the
+# passage floor; retuned on the Mossling dogfood archive.
+_LEGACY_NOTE_MIN_SCORE = 0.40
 
 
 def _parse_archive_time(value) -> datetime | None:
@@ -108,8 +112,10 @@ class MemorySkill(BaseSkill):
         self.memory_dir.mkdir(parents=True, exist_ok=True)
         self._embedding_repair_failures: set[int] = set()
         self._warned_missing_embedding_model = False
-        # Normalized Tier 1 archive vectors, reloaded when the artifact set changes.
+        # Normalized archive vectors (Tier 1 passages, Tier 2 notes), reloaded
+        # when their artifact set changes.
         self._legacy_passage_cache: dict | None = None
+        self._legacy_note_cache: dict | None = None
 
         # Display names for conversation roles (companions, not assistants!)
         persona_name = config.get("_persona_name", "companion")
@@ -1359,7 +1365,8 @@ class MemorySkill(BaseSkill):
 
             raw_rows = self._search_legacy_raw_rows(conn, query, limit)
             passage_rows = self._search_legacy_passage_rows(conn, query, limit, raw_rows)
-            rag_rows = (
+            # Tier 2 archive notes first; developer-era legacy_summaries after.
+            rag_rows = self._search_legacy_note_rows(conn, query, limit, raw_rows) + (
                 self._search_legacy_rag_rows(conn, query, limit)
                 if self._legacy_has_summaries(conn)
                 else []
@@ -1372,65 +1379,104 @@ class MemorySkill(BaseSkill):
 
     def _legacy_passage_vectors(self, conn: sqlite3.Connection
                                 ) -> tuple[np.ndarray, list[dict]] | None:
-        """Load completed Tier 1 segment vectors, cached until the set changes."""
+        """Completed Tier 1 segment vectors (local MiniLM), cached."""
+        return self._legacy_artifact_vectors(
+            conn, "_legacy_passage_cache",
+            "a.artifact_type = ? AND a.hierarchy_level = 0 AND a.model = ?",
+            (TIER1_ARTIFACT_TYPE, DEFAULT_TIER1_MODEL),
+        )
+
+    def _legacy_note_vectors(self, conn: sqlite3.Connection
+                             ) -> tuple[np.ndarray, list[dict]] | None:
+        """Completed Tier 2 archive-note vectors (chunk notes and rollups), cached."""
+        return self._legacy_artifact_vectors(
+            conn, "_legacy_note_cache",
+            "a.artifact_type IN (?, ?)",
+            (CHUNK_SUMMARY_TYPE, ROLLUP_SUMMARY_TYPE),
+        )
+
+    def _legacy_artifact_vectors(self, conn: sqlite3.Connection, cache_attr: str,
+                                 where: str, params: tuple
+                                 ) -> tuple[np.ndarray, list[dict]] | None:
+        """Load normalized artifact vectors, reloaded only when the set changes."""
         try:
             signature = conn.execute(
-                "SELECT COUNT(*), COALESCE(MAX(updated_at), '') "
-                "FROM legacy_enrichment_artifacts "
-                "WHERE artifact_type = ? AND status = 'completed' "
-                "AND hierarchy_level = 0 AND model = ?",
-                (TIER1_ARTIFACT_TYPE, DEFAULT_TIER1_MODEL),
+                "SELECT COUNT(*), COALESCE(MAX(a.updated_at), '') "
+                f"FROM legacy_enrichment_artifacts a WHERE a.status = 'completed' AND {where}",
+                params,
             ).fetchone()
             db_file = conn.execute("PRAGMA database_list").fetchone()[2]
         except sqlite3.Error:
-            return None  # archive predates enrichment: no Tier 1 table yet
+            return None  # archive predates enrichment: no artifact table yet
         if not signature or not signature[0]:
             return None
         cache_key = (str(db_file), int(signature[0]), str(signature[1]))
-        cached = self._legacy_passage_cache
+        cached = getattr(self, cache_attr, None)
         if cached and cached["key"] == cache_key:
             return cached["matrix"], cached["meta"]
 
         rows = conn.execute(
             "SELECT a.session_id, a.first_message_id, a.last_message_id, "
-            "a.artifact_embedding, COALESCE(NULLIF(lm.timestamp, ''), s.created_at) "
+            "a.artifact_embedding, COALESCE(NULLIF(lm.timestamp, ''), s.created_at), "
+            "a.artifact_type, a.hierarchy_level, a.model, a.artifact_text, a.segment_count "
             "FROM legacy_enrichment_artifacts a "
             "JOIN legacy_sessions s ON s.id = a.session_id "
             "LEFT JOIN legacy_messages lm ON lm.id = a.first_message_id "
-            "WHERE a.artifact_type = ? AND a.status = 'completed' "
-            "AND a.hierarchy_level = 0 AND a.model = ? "
+            f"WHERE a.status = 'completed' AND {where} "
             "AND a.first_message_id IS NOT NULL AND a.last_message_id IS NOT NULL",
-            (TIER1_ARTIFACT_TYPE, DEFAULT_TIER1_MODEL),
+            params,
         ).fetchall()
         vectors: list[np.ndarray] = []
         meta: list[dict] = []
         dim = None
-        for session_id, first_id, last_id, blob, when in rows:
-            vec = _blob_to_vec(blob)
-            if vec is None or not len(vec):
+        for (session_id, first_id, last_id, blob, when,
+             artifact_type, level, model_name, text, segment_count) in rows:
+            flat = _blob_to_vec(blob)
+            if flat is None or not len(flat):
                 continue
-            if dim is None:
-                dim = len(vec)
-            if len(vec) != dim:
+            # Tier 2 notes pack several vectors (whole note + sentences) into
+            # one BLOB; Tier 1 rows hold exactly one segment vector each.
+            parts = 1
+            if artifact_type != TIER1_ARTIFACT_TYPE and int(segment_count or 1) > 1:
+                parts = int(segment_count)
+                if len(flat) % parts:
+                    continue
+            note_vectors = []
+            for vec in np.split(flat, parts):
+                if dim is None:
+                    dim = len(vec)
+                norm = float(np.linalg.norm(vec))
+                if len(vec) == dim and norm > 0:
+                    note_vectors.append(vec / norm)
+            if not note_vectors:
                 continue
-            norm = float(np.linalg.norm(vec))
-            if norm <= 0:
-                continue
-            vectors.append(vec / norm)
-            meta.append({
+            item = {
                 "session_id": str(session_id),
                 "first_message_id": int(first_id),
                 "last_message_id": int(last_id),
                 "when": _parse_archive_time(when),
-            })
+            }
+            if artifact_type != TIER1_ARTIFACT_TYPE:
+                item.update({
+                    "artifact_type": str(artifact_type),
+                    "level": int(level or 0),
+                    "model": str(model_name or ""),
+                    "text": str(text or ""),
+                })
+            for segment, vec in enumerate(note_vectors):
+                vectors.append(vec)
+                # Which vector matched: 0 = whole note, n = its n-th sentence.
+                meta.append(item if len(note_vectors) == 1 else {**item, "segment": segment})
         if not vectors:
             return None
         # Recency is measured against the archive's newest passage, not today:
         # an imported archive is all "old", but its latest chats sit closest
         # to where the relationship left off.
-        dated = [m["when"] for m in meta if m["when"] is not None]
+        # A multi-vector note shares one meta dict across its vectors.
+        unique = list({id(m): m for m in meta}.values())
+        dated = [m["when"] for m in unique if m["when"] is not None]
         newest = max(dated) if dated else None
-        for m in meta:
+        for m in unique:
             when = m.pop("when")
             if newest is None:
                 m["recency"] = 0.0
@@ -1440,8 +1486,106 @@ class MemorySkill(BaseSkill):
                 age_days = max(0.0, (newest - when).total_seconds() / 86400)
                 m["recency"] = 0.5 ** (age_days / _LEGACY_PASSAGE_RECENCY_HALF_LIFE_DAYS)
         matrix = np.vstack(vectors).astype(np.float32)
-        self._legacy_passage_cache = {"key": cache_key, "matrix": matrix, "meta": meta}
+        setattr(self, cache_attr, {"key": cache_key, "matrix": matrix, "meta": meta})
         return matrix, meta
+
+    @staticmethod
+    def _note_preview(item: dict) -> str:
+        """Lead with the sentence that matched, when it was a single sentence."""
+        segment = int(item.get("segment") or 0)
+        if segment:
+            sentences = note_segments(item["text"])
+            if segment < len(sentences):
+                return "…" + sentences[segment]
+        return item["text"]
+
+    def _search_legacy_note_rows(self, conn: sqlite3.Connection, query: str,
+                                 limit: int, raw_rows: list[dict]
+                                 ) -> list[tuple[float, dict]]:
+        """Rank Tier 2 archive notes by meaning: one best note per conversation.
+
+        Each note keeps its exact source span. Drill-down prefers an exact hit
+        inside that span, then the span message closest in meaning.
+        """
+        model = _get_embedding_model()
+        if model is None:
+            return []
+        loaded = self._legacy_note_vectors(conn)
+        if not loaded:
+            return []
+        matrix, meta = loaded
+        try:
+            query_vec = np.asarray(
+                model.encode(query, normalize_embeddings=True), dtype=np.float32
+            )
+        except Exception as e:
+            logger.warning(f"Archive note search could not embed the query: {e}")
+            return []
+        if query_vec.shape[-1] != matrix.shape[1]:
+            return []
+        scores = matrix @ query_vec
+        best: dict[str, tuple[float, float, dict]] = {}
+        for idx in np.flatnonzero(scores >= _LEGACY_NOTE_MIN_SCORE):
+            item = meta[int(idx)]
+            score = float(scores[idx])
+            rank = score + _LEGACY_PASSAGE_RECENCY_BONUS * item["recency"]
+            current = best.get(item["session_id"])
+            if current is None or rank > current[0]:
+                best[item["session_id"]] = (rank, score, item)
+
+        notes: list[tuple[float, dict]] = []
+        for _, score, item in sorted(best.values(), key=lambda v: v[0], reverse=True):
+            session = conn.execute(
+                "SELECT title, created_at, message_count FROM legacy_sessions WHERE id = ?",
+                (item["session_id"],),
+            ).fetchone()
+            if not session:
+                continue
+            span_messages = [dict(r) for r in conn.execute(
+                "SELECT lm.id, lm.role, lm.content, lm.timestamp FROM legacy_messages lm "
+                "WHERE lm.session_id = ? AND lm.position BETWEEN "
+                "(SELECT position FROM legacy_messages WHERE id = ?) AND "
+                "(SELECT position FROM legacy_messages WHERE id = ?) "
+                "AND lm.role IN ('user', 'assistant') "
+                "AND COALESCE(lm.attachment_placeholder, 0) = 0 "
+                "ORDER BY lm.position, lm.id",
+                (item["session_id"], item["first_message_id"], item["last_message_id"]),
+            ).fetchall() if str(r["content"] or "").strip()]
+            if not span_messages:
+                continue  # source messages are gone; the note is stale
+            span_ids = {m["id"] for m in span_messages}
+            exact = next((r["id"] for r in raw_rows if r["id"] in span_ids), None)
+            notes.append((score, {
+                "session_id": item["session_id"],
+                "title": session["title"],
+                "created_at": span_messages[0]["timestamp"] or session["created_at"],
+                "message_count": session["message_count"],
+                "span_count": len(span_messages),
+                "summary_text": self._note_preview(item),
+                "note_kind": (
+                    "conversation" if item["artifact_type"] == ROLLUP_SUMMARY_TYPE
+                    else "part"
+                ),
+                "byline": item["model"],
+                "chunk_index": 0,
+                "first_msg_id": item["first_message_id"],
+                "last_msg_id": item["last_message_id"],
+                "drilldown_id": exact,
+                "messages": span_messages,
+            }))
+            if len(notes) >= limit:
+                break
+
+        # Notes without an exact hit point at their span's closest message.
+        pending = [(score, {"messages": n["messages"][:40], "anchor": n["messages"][0]})
+                   for score, n in notes if n["drilldown_id"] is None]
+        self._choose_passage_anchors(model, query_vec, pending)
+        anchors = iter([p["anchor"]["id"] for _, p in pending])
+        for _, note in notes:
+            if note["drilldown_id"] is None:
+                note["drilldown_id"] = next(anchors)
+            note.pop("messages", None)
+        return notes
 
     def _search_legacy_passage_rows(self, conn: sqlite3.Connection, query: str,
                                     limit: int, raw_rows: list[dict]
@@ -1810,19 +1954,26 @@ class MemorySkill(BaseSkill):
             chunk_label = ""
             if row["chunk_index"] > 0:
                 chunk_label = f" [segment {row['chunk_index']}]"
+            if row.get("note_kind") == "part":
+                chunk_label = f" [note on {row['span_count']} messages]"
 
             lines.append(
                 f"\n📌 [{date}] \"{title}\" ({msg_count} msgs, relevance: {int(score*100)}%){chunk_label}"
             )
-            # Show summary preview (truncated)
-            summary = row["summary_text"] or ""
+            # Show summary preview (truncated, one line)
+            summary = " ".join((row["summary_text"] or "").split())
             if len(summary) > 300:
                 summary = summary[:297] + "..."
             lines.append(f"   {summary}")
+            if row.get("byline"):
+                # Another model wrote this note: never let it pass as our own voice.
+                lines.append(f"   (archive note by {row['byline']})")
 
             # Prefer an exact hit from this summary range, then from the same
             # session, before falling back to the summary's first message.
-            drilldown_id = self._legacy_summary_drilldown_id(row, raw_rows)
+            drilldown_id = row.get("drilldown_id") or self._legacy_summary_drilldown_id(
+                row, raw_rows
+            )
             if drilldown_id:
                 lines.append(
                     f"   → Expand with: get_legacy_context(message_id={drilldown_id})"

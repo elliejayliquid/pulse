@@ -28,6 +28,7 @@ from core.context import ContextManager
 from core.scheduler import ScheduleManager
 from core.recap_task import RecapTask
 from core.archive_enrichment import run_one_idle_enrichment
+from core.archive_summaries import run_one_tier2_step, tier2_settings
 
 logger = logging.getLogger(__name__)
 
@@ -259,6 +260,7 @@ class PulseEngine:
             int(enrichment_config.get("idle_after_seconds", 300) or 300),
         )
         self._last_enrichment_status = None
+        self._tier2_status = None
 
 
         # Action log — tracks what the companion does each heartbeat
@@ -466,6 +468,7 @@ class PulseEngine:
             ),
             "scheduled_tasks": scheduled_tasks,
             "enrichment": self._last_enrichment_status,
+            "tier2_summaries": self._tier2_status,
         }
 
     async def _run_idle_enrichment_once(self, silence_seconds: float) -> dict | None:
@@ -519,7 +522,61 @@ class PulseEngine:
                 "status": "outdated",
                 "updated_at": job.get("updated_at"),
             }
+        else:
+            # No local Tier 1 work this tick: Tier 2 summaries may use it.
+            await self._run_idle_summaries(silence_seconds)
         return result
+
+    async def _run_idle_summaries(self, silence_seconds: float) -> None:
+        """Opt-in Tier 2: archive notes, one summarizer call at a time while idle."""
+        settings = tier2_settings(self.config)
+        if settings.mode == "off":
+            return
+        started = time.time()
+        while True:
+            try:
+                step = await asyncio.to_thread(
+                    run_one_tier2_step,
+                    self.db.db_path,
+                    settings,
+                    ai_name=self.context.ai_name,
+                    user_name=self.context.user_name,
+                )
+            except Exception as exc:
+                logger.warning(f"Tier 2 archive summary step failed: {exc}")
+                self._tier2_status = {"status": "error", "error": str(exc)[:200]}
+                return
+            job = step.get("job") or {}
+            self._tier2_status = {
+                "job_id": job.get("id"),
+                "status": job.get("status"),
+                "reason": step.get("reason"),
+                "detail": (step.get("detail") or job.get("last_error") or "")[:200],
+                "completed_chunks": job.get("completed_chunks", 0),
+                "total_chunks": job.get("total_chunks", 0),
+                "completed_rollups": job.get("completed_rollups", 0),
+                "total_rollups": job.get("total_rollups", 0),
+                "tokens_used": job.get("tokens_used", 0),
+                "token_cap": settings.token_cap,
+            }
+            if step.get("reason") in {"chunk", "rollup", "chunk_failed"}:
+                logger.info(
+                    "Tier 2 archive summary: %s (%s/%s chunks, %s/%s rollups, %s tokens)",
+                    step.get("reason"),
+                    job.get("completed_chunks", 0), job.get("total_chunks", 0),
+                    job.get("completed_rollups", 0), job.get("total_rollups", 0),
+                    job.get("tokens_used", 0),
+                )
+            elif step.get("reason") in {"gated", "token_cap", "summarizer_unavailable"}:
+                logger.info("Tier 2 archive summaries waiting: %s",
+                            self._tier2_status["detail"] or step.get("reason"))
+            if not step.get("worked"):
+                return
+            # Keep going inside this tick's budget, but only while still idle.
+            if time.time() - started >= settings.seconds_per_tick:
+                return
+            if time.time() - self._last_activity < self._enrichment_idle_seconds:
+                return
 
     def _write_runtime_status(self, phase: str = "running", running: bool = True, **extra):
         if not self.runtime_status:

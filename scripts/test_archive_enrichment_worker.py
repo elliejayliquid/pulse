@@ -216,7 +216,12 @@ def test_engine_runs_only_one_chunk_during_idle_window() -> None:
     engine.db = SimpleNamespace(db_path=Path("test-persona.db"))
     engine._enrichment_idle_seconds = 60
     engine.interval = 3600
+    engine._unanswered_heartbeats = 0
+    engine._away_mode_override = None
+    engine._away_mode_config = "always"
+    engine.config = {}  # Tier 2 summaries off: only the Tier 1 path runs
     engine._last_enrichment_status = None
+    engine._tier2_status = None
     completed = {
         "claimed": True,
         "completed": True,
@@ -318,7 +323,13 @@ def test_artifact_schema_migrates_existing_database() -> None:
             version = conn.execute(
                 "SELECT value FROM legacy_enrichment_meta WHERE key = 'schema_version'"
             ).fetchone()[0]
-            assert version == "2"
+            assert version == "3"
+            job_columns = {
+                row[1] for row in conn.execute(
+                    "PRAGMA table_info(legacy_enrichment_jobs)"
+                ).fetchall()
+            }
+            assert {"generation_spec", "tokens_used"} <= job_columns
 
 
 def test_real_model_segmentation_uses_token_limit_and_preserves_unicode() -> None:

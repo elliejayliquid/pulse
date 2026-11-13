@@ -6,7 +6,7 @@
 **Related:** `new_persona_v1.md`, `continuity_section.md`, `journal_search_mirror.md`, `Implemented/claude_legacy_implementation_plan.md`
 **Reviewed:** 2026-07-04 (Debugger) — architecture confirmed sound; additive gaps folded in below (identity sources, public inbound format, drop-zone trust copy, parser fixtures, preview cache eviction).
 **Updated:** 2026-09-16 (Lena + Sol) — Phase 3a manually signed off with Vale's real OpenRouter archive; Phase 3b read-only continuation preflight and durable pause/resume enrichment planning added; the Tier 1 worker now runs one local chunk at a time under the engine's idle policy; Grok backend export preview and incremental supplemental-import requirements documented. The 2026-07-16 three-layer, migration, and enrichment-tier decisions remain in force.
-**Updated:** 2026-11-13 (Lena + Debugger) — semantic retrieval over completed Tier 1 artifacts is live in `search_legacy`, merged with FTS and keeping message-level drill-down; dogfooded on a scratch copy of `Mossling`. The GUI queue/pause manual pass is deferred because `Mossling` now runs on the home server.
+**Updated:** 2026-11-13 (Lena + Debugger) — semantic retrieval over completed Tier 1 artifacts is live in `search_legacy`, merged with FTS and keeping message-level drill-down; dogfooded on a scratch copy of `Mossling`. The GUI queue/pause manual pass is deferred because `Mossling` now runs on the home server. The Tier 2 backend is also built: config-gated (`enrichment.tier2`), signed first-person archive notes and rollups, searchable by sentence. It was API-dogfooded on three approved conversations; the local GPU run and the GUI window are next.
 
 ## Goal
 
@@ -955,8 +955,107 @@ Status (2026-09-16):
   mismatches, and up to 23 segments for one oversized parent. Duplicate
   re-import recognized all 29 conversations and added zero rows. SQLite
   integrity remained `ok`; live `sessions` / `messages` remained empty.
-- Tier 2 summary generation, including the local/private llama.cpp path, remains
-  unimplemented.
+- Tier 2 status is below (2026-11-13).
+
+Tier 2 status (2026-11-13, Lena + Debugger). The backend is built and
+API-dogfooded; the GUI enrichment window and the local GPU dogfood are next.
+
+Decisions (made in discussion with Lena):
+
+- **Where it runs and where the model is are separate questions.** The worker
+  runs inside the persona's engine during idle time, wherever the persona lives
+  (the boys live on the home server). The summarizer is either an API provider
+  or any OpenAI-compatible **local** endpoint: the persona's own llama-server,
+  or another machine on the home network, such as the PC's GPU. An unreachable
+  local endpoint (PC asleep) means "wait", never a failed attempt.
+- **The opt-in lives in the persona's `config.yaml` (`enrichment.tier2`), not
+  in the database.** The PC GUI deliberately refuses database writes for
+  remote personas, while config already syncs both ways. The job's progress
+  stays durable in the database. The provider/consent/cost gates are therefore
+  config values, checked before every model call:
+  - `mode`: off, local, or api.
+  - `consent`: must name the API provider, meaning "my chat text goes there".
+  - `token_cap`: the cost approval; the worker pauses at it, and raising it
+    resumes.
+  Changing the provider, endpoint, model, or prompt version plans a new job.
+  When that job finishes, its notes replace the older generation per
+  conversation, so search never shows two generations. Recovery never widens
+  the approved provider.
+- **Voice: the companion's point of view, plain wording, signed.** Notes say
+  "we" and "I" (the companion) and name the human. They contain no pet names,
+  roleplay, or invented feelings, quote at most two short phrases, and end
+  with one "Tone:" line. An intimate stretch is named in a few plain words
+  without details. Search shows `(archive note by <model>)`, so another
+  model's writing never passes as the companion's own voice. The warm,
+  in-character text stays reserved for the landing bridge.
+
+Implementation (`core/archive_summaries.py`):
+
+- **Chunks.** `summary-chunks-v1` plans its own larger exchange-preserving
+  chunks (~3k estimated tokens; Tier 1's 220-token chunks are far too small
+  for useful notes). It uses the same job, chunk, and artifact tables with
+  `tier = 2`. Jobs gained `generation_spec` and `tokens_used`; the schema is
+  now v3. `latest_enrichment_job` and chunk claims are tier-aware, so the
+  Tier 1 worker never touches Tier 2 work.
+- **One model call per step.** A step writes either a chunk note
+  (`chunk_summary`, exact message span) or one rollup group
+  (`rollup_summary`, 8 notes per group, repeated until one note covers the
+  conversation). Single-chunk conversations need no rollup. The engine runs
+  Tier 2 only when Tier 1 has no local work, and keeps stepping for up to
+  `seconds_per_tick` (default 40 s) while the companion stays idle.
+- **Durability.** An unreachable summarizer returns the chunk to pending
+  without spending an attempt. Bad output is retried up to 3 times, then the
+  chunk is left failed and the job completes with an error count. A pause
+  requested mid-call takes effect right after the call. Re-planning after new
+  imports reuses existing notes by content fingerprint without a model call.
+- **Notes become search vectors.** Each note is embedded locally as the
+  whole note plus one vector per sentence, packed into the artifact's
+  embedding BLOB (`segment_count`). On the API subset, the whole-note vector
+  scored real single-fact matches at only 0.37-0.40, because a multi-topic
+  note averages out. The best sentence scored 0.47-0.58, while unrelated
+  queries stayed at 0.15-0.28.
+- **Search.** `search_legacy` shows Tier 2 notes under "Related conversation
+  summaries": one best note per conversation, a 0.40 floor, and the same
+  recency tiebreak as passages. The preview leads with the sentence that
+  matched, and the note is signed. Drill-down prefers an exact FTS hit in the
+  note's span, then the span message closest in meaning. Developer-era
+  `legacy_summaries` still follow.
+- **Tests.** `scripts/test_archive_summaries.py` covers the gates (including
+  an unquoted YAML `off`), a full run with nested rollups, outage handling,
+  retries, the token cap, user pause, reuse after a new import, generation
+  replacement, sentence vectors, search, and the engine hook.
+
+API dogfood (2026-11-13). This ran on a scratch database holding only three
+conversations Lena approved for an API test (Global Population, Moonlit
+Garden, Tea Tasting; 36 messages). The model was
+`anthropic/claude-haiku-5.5` via Mossling's own OpenRouter key; Anthropic does
+not train on API traffic.
+
+- Each pass made 8 chunk notes and 1 rollup in about 30 s, using roughly 28k
+  tokens (about $0.004).
+- The first estimate ran ~25% low. It is now calibrated to
+  `1.3 × transcript estimate + 800 per chunk + 2,800 per rollup`.
+- Prompt v1 slipped into third person ("Mossling explained…") and narrated
+  part numbers. v2 added the no-name, no-meta, and intimacy rules. v3 labels
+  the companion's turns `Name (me):` and ends each request with a perspective
+  reminder; it had zero third-person slips.
+- Search found "the ticket I wrote for my intern about fishing" and "which
+  religion says everything has a soul" with exact drill-down, and correctly
+  found nothing for unrelated queries. "When that guy in the comments
+  lectured me" remains a semantic miss: the note says "hostile online reply".
+- This dev machine's Python could not verify TLS through the local network
+  inspection, so the test run pointed `SSL_CERT_FILE` at an export of the
+  Windows root store. Pulse itself is unchanged.
+
+Not done yet:
+
+- The local GPU dogfood over the whole `Mossling` copy (the 5060 Ti was busy
+  training).
+- The GUI enrichment window (mode, provider/model, consent line, estimate,
+  progress).
+- The local model guide.
+- A native Bedrock summarizer: Anthropic, OpenAI, OpenRouter, and custom
+  OpenAI-compatible endpoints are supported.
 
 ### Phase 5: Search and Drill-Down
 
@@ -1058,8 +1157,8 @@ or dies long-term.
 ## Next Practical Slice (2026-11-13)
 
 The durable planner, one-chunk Tier 1 execution core, idle scheduling, live
-GUI progress, and semantic retrieval over Tier 1 artifacts are complete. The
-revised order:
+GUI progress, semantic retrieval over Tier 1 artifacts, and the Tier 2
+backend are complete. The revised order:
 
 1. ~~Add semantic retrieval over completed Tier 1 chunk artifacts, merged with
    the existing FTS results and preserving source-message drill-down.~~ Done
@@ -1070,9 +1169,14 @@ revised order:
    2026-11-03), so this pass happens there or on a temporarily pulled-back
    copy. Keep living archives out of scope until that observation is signed
    off.
-3. Add Tier 2 opt-in chunk summaries and recursive rollups with provider/privacy/
-   cost confirmation. Support local/private summaries through Pulse's managed
-   local provider, and reuse verified rollups for on-demand bridge preparation.
+3. Tier 2 opt-in chunk summaries and recursive rollups: **backend done
+   2026-11-13** (config gates, durable worker, signed notes, search layer;
+   API-dogfooded, see Phase 4). Remaining:
+   - Run the local GPU dogfood over the full `Mossling` copy.
+   - Build the Enrichment settings window in the GUI (mode,
+     provider/model, the "your chat text goes to X" line, estimate, progress).
+     It writes `enrichment.tier2` to the persona's config.
+   - Reuse verified rollups for on-demand bridge preparation.
 4. Add the resource-aware local summarization guide and tested model presets;
    keep recommendations versioned and provider-neutral rather than hardcoded.
 5. In a separate final apply boundary:

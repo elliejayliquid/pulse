@@ -324,3 +324,25 @@ dev_tick:
 lor_identity:
   model: "transient"
   nickname: ""                    # your companion's name for LoR posts
+
+# --- Imported-history enrichment ---
+# Tier 1 (always on, local, free): MiniLM embeddings of imported chats, built
+# one chunk at a time while the companion is idle. Powers search_legacy's
+# "related passages".
+# Tier 2 (opt-in): LLM archive notes, written from the companion's point of
+# view and signed with the model that wrote them, plus one rollup note per
+# conversation. Set it per persona (personas/<name>/config.yaml).
+enrichment:
+  idle_after_seconds: 300          # silence before background enrichment runs
+  tier2:
+    mode: "off"                    # off | local | api
+    # local: any OpenAI-compatible server, e.g. the PC's GPU over the LAN.
+    # Leave endpoint empty to use this persona's own llama-server.
+    # endpoint: "http://192.168.0.10:8012/v1"
+    # model: "gemma-4-12B"
+    # api: your chat text is sent to the provider. consent must name it.
+    # provider: "openrouter"       # openrouter | openai | anthropic | custom
+    # model: "anthropic/claude-haiku-5.5"
+    # consent: "openrouter"
+    # token_cap: 600000            # approved model tokens; the worker pauses at it
+    # seconds_per_tick: 40         # keep summarizing this long per idle tick

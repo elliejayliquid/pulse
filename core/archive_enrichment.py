@@ -2,7 +2,8 @@
 
 The planner creates deterministic, exchange-preserving chunks.  The Tier 1
 runner claims exactly one durable chunk, embeds it locally, and records the
-artifact.  Scheduling and Tier 2 summary generation remain separate concerns.
+artifact.  Tier 2 summaries (``core/archive_summaries.py``) reuse these job,
+chunk, and artifact tables with their own planner version and ``tier = 2``.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from typing import Any, Callable
 from core.embeddings import chunk_text, embedding_to_blob
 
 
-ENRICHMENT_SCHEMA_VERSION = 2
+ENRICHMENT_SCHEMA_VERSION = 3
 PLANNER_VERSION = "exchange-chunks-v4-token-safe-segments"
 DEFAULT_CHUNK_TOKEN_BUDGET = 220
 MAX_TIER1_CHUNK_TOKEN_BUDGET = 220
@@ -139,6 +140,22 @@ def ensure_enrichment_tables(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE legacy_enrichment_artifacts "
             "ADD COLUMN segment_count INTEGER NOT NULL DEFAULT 1"
+        )
+    job_columns = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(legacy_enrichment_jobs)").fetchall()
+    }
+    # Tier 2: which summarizer the job was planned for, and how many model
+    # tokens it has spent against the persona's approved token cap.
+    if "generation_spec" not in job_columns:
+        conn.execute(
+            "ALTER TABLE legacy_enrichment_jobs "
+            "ADD COLUMN generation_spec TEXT NOT NULL DEFAULT ''"
+        )
+    if "tokens_used" not in job_columns:
+        conn.execute(
+            "ALTER TABLE legacy_enrichment_jobs "
+            "ADD COLUMN tokens_used INTEGER NOT NULL DEFAULT 0"
         )
     conn.execute(
         "INSERT INTO legacy_enrichment_meta(key, value) VALUES ('schema_version', ?) "
@@ -284,11 +301,13 @@ def plan_archive_enrichment(
     return result
 
 
-def latest_enrichment_job(conn: sqlite3.Connection) -> dict[str, Any] | None:
-    """Return the latest durable job, if any."""
+def latest_enrichment_job(conn: sqlite3.Connection, tier: int = 1) -> dict[str, Any] | None:
+    """Return the latest durable job of one tier, if any."""
     ensure_enrichment_tables(conn)
     row = conn.execute(
-        "SELECT id FROM legacy_enrichment_jobs ORDER BY created_at DESC, id DESC LIMIT 1"
+        "SELECT id FROM legacy_enrichment_jobs WHERE tier = ? "
+        "ORDER BY created_at DESC, id DESC LIMIT 1",
+        (int(tier),),
     ).fetchone()
     return enrichment_job_status(conn, str(row[0])) if row else None
 
@@ -368,8 +387,9 @@ def claim_next_enrichment_chunk(
     job_id: str,
     *,
     now: datetime | None = None,
+    tier: int = 1,
 ) -> dict[str, Any] | None:
-    """Atomically claim the next pending chunk from one queued Tier 1 job.
+    """Atomically claim the next pending chunk from one queued job of ``tier``.
 
     The caller must commit the claim before doing model work so another process
     can observe the heartbeat and recover it after an interruption.
@@ -381,9 +401,9 @@ def claim_next_enrichment_chunk(
         "SELECT jc.chunk_id FROM legacy_enrichment_job_chunks jc "
         "JOIN legacy_enrichment_jobs j ON j.id = jc.job_id "
         "WHERE jc.job_id = ? AND jc.status = 'pending' "
-        "AND j.tier = 1 AND j.status = 'queued' AND j.pause_requested = 0 "
+        "AND j.tier = ? AND j.status = 'queued' AND j.pause_requested = 0 "
         "AND j.current_chunk_id = '' ORDER BY jc.ordinal LIMIT 1",
-        (job_id,),
+        (job_id, int(tier)),
     ).fetchone()
     if not candidate:
         return None
@@ -394,9 +414,9 @@ def claim_next_enrichment_chunk(
         "attempts = attempts + 1, claimed_at = ?, completed_at = '', last_error = '' "
         "WHERE job_id = ? AND chunk_id = ? AND status = 'pending' "
         "AND EXISTS (SELECT 1 FROM legacy_enrichment_jobs j WHERE j.id = ? "
-        "AND j.tier = 1 AND j.status = 'queued' AND j.pause_requested = 0 "
+        "AND j.tier = ? AND j.status = 'queued' AND j.pause_requested = 0 "
         "AND j.current_chunk_id = '')",
-        (claimed_at, job_id, chunk_id, job_id),
+        (claimed_at, job_id, chunk_id, job_id, int(tier)),
     ).rowcount
     if not claimed:
         return None
