@@ -29,6 +29,8 @@ from core.archive_summaries import (
     _rollups_needed,
     clean_note,
     run_one_tier2_step,
+    SummarizerRejected,
+    endpoint_origin,
     tier2_gate,
     tier2_settings,
 )
@@ -122,20 +124,54 @@ def test_settings_and_gates() -> None:
     import yaml
     unquoted = yaml.safe_load("enrichment:\n  tier2:\n    mode: off\n")
     assert tier2_settings(unquoted).mode == "off"
+    # Local, on the persona's own llama-server: signed with its model file.
     local = tier2_settings({"enrichment": {"tier2": {"mode": "local"}},
-                            "provider": {"type": "local"}, "server": {"port": 8099}})
+                            "provider": {"type": "local"}, "server": {"port": 8099},
+                            "model": {"model_file": "gemma-4-12B-it-QAT-Q4_0.gguf"}})
     assert local.endpoint == "http://127.0.0.1:8099/v1" and tier2_gate(local) == ""
-    no_server = tier2_settings({"enrichment": {"tier2": {"mode": "local"}},
+    assert local.model == "gemma-4-12B-it-QAT-Q4_0"
+    no_server = tier2_settings({"enrichment": {"tier2": {"mode": "local", "model": "m"}},
                                 "provider": {"type": "openrouter"}})
     assert "endpoint" in tier2_gate(no_server)
+
+    def gate(**tier2):
+        return tier2_gate(tier2_settings({"enrichment": {"tier2": tier2}}))
+
+    # Notes must always be signable.
+    assert "model" in gate(mode="local", endpoint="http://127.0.0.1:8012/v1")
+    # Local means localhost / LAN only.
+    for url in ("http://127.0.0.1:8012/v1", "http://localhost:8012/v1",
+                "http://192.168.0.10:8012/v1", "http://[::1]:8012/v1"):
+        assert gate(mode="local", endpoint=url, model="m") == "", url
+    for url in ("http://8.8.8.8:8012/v1", "https://api.openai.com/v1",
+                "http://0.0.0.0:8012/v1", "ftp://192.168.0.10/v1",
+                "http://no-such-host.invalid:8012/v1"):
+        assert "local" in gate(mode="local", endpoint=url, model="m") or \
+            "endpoint" in gate(mode="local", endpoint=url, model="m"), url
+    # API consent names the provider, and named providers keep their own host.
     api = {"mode": "api", "provider": "openrouter", "model": "cheap/model"}
-    assert "consent" in tier2_gate(tier2_settings({"enrichment": {"tier2": api}}))
-    wrong = dict(api, consent="openai", token_cap=1000)
-    assert "consent" in tier2_gate(tier2_settings({"enrichment": {"tier2": wrong}}))
-    uncapped = dict(api, consent="openrouter")
-    assert "token" in tier2_gate(tier2_settings({"enrichment": {"tier2": uncapped}}))
-    ok = tier2_settings({"enrichment": {"tier2": dict(uncapped, token_cap=5000)}})
+    assert "consent" in gate(**api)
+    assert "consent" in gate(**api, consent="openai", token_cap=1000)
+    assert "token" in gate(**api, consent="openrouter")
+    ok = tier2_settings({"enrichment": {"tier2": dict(api, consent="openrouter",
+                                                      token_cap=5000)}})
     assert ok.endpoint == "https://openrouter.ai/api/v1" and tier2_gate(ok) == ""
+    hijack = gate(mode="api", provider="openai", model="m", consent="openai", token_cap=9,
+                  endpoint="https://evil.example.com/v1")
+    assert "https://api.openai.com" in hijack and "custom" in hijack, hijack
+    assert "custom" in gate(**api, consent="openrouter", token_cap=9,
+                            endpoint="https://openrouter.ai.evil.example/api/v1")
+    assert gate(mode="api", provider="anthropic", model="m", consent="anthropic",
+                token_cap=9) == ""
+    assert "https://api.anthropic.com" in gate(
+        mode="api", provider="anthropic", model="m", consent="anthropic", token_cap=9,
+        endpoint="https://proxy.example.com")
+    # A custom server: consent must name its exact origin.
+    custom = {"mode": "api", "provider": "custom", "model": "m", "token_cap": 9,
+              "endpoint": "https://llm.example.com:8443/v1"}
+    assert "https://llm.example.com:8443" in gate(**custom, consent="custom")
+    assert gate(**custom, consent="https://llm.example.com:8443") == ""
+    assert endpoint_origin("HTTPS://OpenRouter.ai:443/api/v1") == "https://openrouter.ai"
     assert _rollups_needed(1) == 0 and _rollups_needed(2) == 1
     assert _rollups_needed(9) == 2 and _rollups_needed(10) == 3
     assert clean_note("<think>x</think>Here is the note:\nWe met.") == "We met."
@@ -166,6 +202,7 @@ def test_full_run_writes_signed_notes_and_rollups() -> None:
         system = fake.calls[0][0]["content"]
         assert '"we" for both' in system and "Mossling" in system and "Lena" in system
         assert "part 1 of 10" in fake.calls[0][1]["content"]
+        assert '"he"' not in system and "third person" in system
         assert "Lena: About the garden 0" in fake.calls[0][1]["content"]
         assert len(fake.calls) == 14
         # Done means done: no more model calls.
@@ -208,22 +245,99 @@ def test_bad_output_retries_then_completes_with_errors() -> None:
         assert "could not be summarized" in final["last_error"]
 
 
-def test_token_cap_pauses_and_raising_it_resumes() -> None:
+class ByteBiller(FakeSummarizer):
+    """A pessimistic real provider, modelled independently of Pulse's formula:
+    one token per UTF-8 byte (the densest a byte-level BPE can be), 4 template
+    tokens per message, and the whole output allowance always used."""
+
+    def __call__(self, messages, max_tokens):
+        text, _ = super().__call__(messages, max_tokens)
+        billed = sum(len(m["content"].encode("utf-8")) + 4 for m in messages) + max_tokens
+        self.billed.append((billed, messages))
+        return text, billed
+
+    def __init__(self):
+        super().__init__()
+        self.billed = []
+
+
+def _seed_dense(db_path: Path, exchanges: int) -> None:
+    """Emoji and CJK: ~4 UTF-8 bytes per character, far denser than English."""
+    with closing(sqlite3.connect(db_path)) as conn:
+        ensure_legacy_archive_tables(conn)
+        conn.execute(
+            "INSERT INTO legacy_sessions(id, source, source_conversation_id, title, "
+            "created_at, message_count) VALUES ('s-dense', 'test', 's-dense', "
+            "'Moon garden 🌙', '2025-01-01T10:00:00', ?)", (exchanges * 2,))
+        for i in range(exchanges):
+            for j, role in enumerate(("user", "assistant")):
+                conn.execute(
+                    "INSERT INTO legacy_messages(session_id, position, role, content, "
+                    "timestamp) VALUES ('s-dense', ?, ?, ?, ?)",
+                    (i * 2 + j, role, f"garden {i} " + "🌙✨🌿月庭" * 120,
+                     f"2025-01-01 10:{i:02d}"))
+        conn.commit()
+
+
+def test_token_cap_holds_against_dense_text_and_raising_it_resumes() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "mossling.db"
+        _seed_dense(db_path, 4)
+        api = Tier2Settings(mode="api", provider="openrouter",
+                            endpoint="https://openrouter.ai/api/v1", model="cheap",
+                            consent="openrouter", token_cap=16000, chunk_tokens=1000)
+        fake = ByteBiller()
+        steps = _run_all(db_path, api, fake)
+        assert steps[-1]["reason"] == "token_cap", steps[-1]
+        used = steps[-1]["job"]["tokens_used"]
+        assert 0 < used <= api.token_cap, used  # a real cap, even at worst case
+        assert 0 < len(fake.calls) < 4
+        assert steps[-1]["job"]["last_error"].startswith("Token cap")
+        assert steps[-1]["job"]["status"] == "paused"
+        # The blocked chunk was handed back untouched, not counted as tried.
+        with closing(sqlite3.connect(db_path)) as conn:
+            attempts = [r[0] for r in conn.execute(
+                "SELECT attempts FROM legacy_enrichment_job_chunks WHERE status = 'pending'")]
+        assert attempts and all(a == 0 for a in attempts), attempts
+        # Still paused on the next tick, with no call made.
+        calls = len(fake.calls)
+        again = run_one_tier2_step(db_path, api, ai_name="Mossling", user_name="Lena",
+                                   summarizer=fake, encoder=encode)
+        assert again["reason"] == "token_cap" and len(fake.calls) == calls
+        # The old chars/2 estimate would have under-reserved this text: the
+        # scenario that let a call slip past the cap.
+        billed, messages = fake.billed[0]
+        assert sum(len(m["content"]) for m in messages) // 2 + 600 < billed
+        raised = Tier2Settings(**{**api.__dict__, "token_cap": 100_000})
+        steps = _run_all(db_path, raised, fake)
+        assert steps[-1]["job"]["status"] == "completed", steps[-1]
+        assert steps[-1]["job"]["tokens_used"] <= raised.token_cap
+
+
+def test_a_call_billed_past_its_reservation_stops_the_job() -> None:
+    from core.archive_summaries import _call_reserve
+
+    class OverBiller(FakeSummarizer):
+        def __call__(self, messages, max_tokens):
+            text, _ = super().__call__(messages, max_tokens)
+            return text, _call_reserve(messages, max_tokens) + 1
+
     with tempfile.TemporaryDirectory() as tmp:
         db_path = Path(tmp) / "mossling.db"
         _seed(db_path, {"s-garden": ("garden", 3)})
-        api = Tier2Settings(mode="api", provider="openrouter", endpoint="https://x/v1",
-                            model="cheap", consent="openrouter", token_cap=250,
-                            chunk_tokens=1000)
-        fake = FakeSummarizer(tokens=150)
-        steps = _run_all(db_path, api, fake)
-        assert steps[-1]["reason"] == "token_cap", steps[-1]
-        assert len(fake.calls) == 2  # 150 + 150 >= 250: the third call never happens
-        assert "Token cap reached" in steps[-1]["job"]["last_error"]
-        assert steps[-1]["job"]["status"] == "paused"
-        raised = Tier2Settings(**{**api.__dict__, "token_cap": 10_000})
-        steps = _run_all(db_path, raised, fake)
-        assert steps[-1]["job"]["status"] == "completed", steps[-1]
+        api = Tier2Settings(mode="api", provider="openrouter",
+                            endpoint="https://openrouter.ai/api/v1", model="cheap",
+                            consent="openrouter", token_cap=1_000_000, chunk_tokens=1000)
+        fake = OverBiller()
+        step = run_one_tier2_step(db_path, api, ai_name="M", user_name="L",
+                                  summarizer=fake, encoder=encode)
+        assert step["reason"] == "overbilled" and "Stopped" in step["detail"]
+        # Sticky: unlike a cap pause it does not resume by itself.
+        for _ in range(3):
+            held = run_one_tier2_step(db_path, api, ai_name="M", user_name="L",
+                                      summarizer=fake, encoder=encode)
+            assert held["reason"] == "job_paused"
+        assert len(fake.calls) == 1
 
 
 def test_consent_gate_blocks_any_call() -> None:
@@ -231,7 +345,8 @@ def test_consent_gate_blocks_any_call() -> None:
         db_path = Path(tmp) / "mossling.db"
         _seed(db_path, {"s-garden": ("garden", 1)})
         fake = FakeSummarizer()
-        unconsented = Tier2Settings(mode="api", provider="openrouter", endpoint="https://x/v1",
+        unconsented = Tier2Settings(mode="api", provider="openrouter",
+                                    endpoint="https://openrouter.ai/api/v1",
                                     model="cheap", token_cap=1000)
         step = run_one_tier2_step(db_path, unconsented, ai_name="M", user_name="L",
                                   summarizer=fake, encoder=encode)
@@ -371,12 +486,116 @@ def test_notes_get_sentence_vectors_so_single_facts_match() -> None:
             db.close()
 
 
+
+def test_rejected_requests_wait_without_spending_attempts() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "mossling.db"
+        _seed(db_path, {"s-garden": ("garden", 1)})
+        bad_key = FakeSummarizer(fail_with=SummarizerRejected("401 invalid key"))
+        for _ in range(4):
+            step = run_one_tier2_step(db_path, LOCAL, ai_name="M", user_name="L",
+                                      summarizer=bad_key, encoder=encode)
+            assert step["reason"] == "summarizer_rejected"
+        with closing(sqlite3.connect(db_path)) as conn:
+            row = conn.execute("SELECT status, attempts FROM legacy_enrichment_job_chunks").fetchone()
+            error = conn.execute(
+                "SELECT last_error FROM legacy_enrichment_jobs WHERE tier = 2").fetchone()[0]
+        assert row == ("pending", 0) and "rejected" in error
+
+
+class RollupBreaker(FakeSummarizer):
+    """Chunk notes work; rollup calls return nothing usable."""
+
+    def __call__(self, messages, max_tokens):
+        text, tokens = super().__call__(messages, max_tokens)
+        if "consecutive parts" in messages[-1]["content"]:
+            return "  ", 77
+        return text, tokens
+
+
+def test_failing_rollups_are_bounded_and_their_spend_is_kept() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "mossling.db"
+        _seed(db_path, {"s-garden": ("garden", 2)})
+        fake = RollupBreaker()
+        steps = _run_all(db_path, LOCAL, fake)
+        reasons = [s["reason"] for s in steps]
+        assert reasons.count("rollup_failed") == 3, reasons
+        assert steps[-1]["reason"] == "complete"
+        job = steps[-1]["job"]
+        assert job["failed_rollups"] == 1 and "rollup" in job["last_error"]
+        assert job["progress_percent"] == 100.0
+        assert job["tokens_used"] == 2 * 100 + 3 * 77  # failed calls still count
+        rollup_calls = [c for c in fake.calls if "consecutive parts" in c[-1]["content"]]
+        assert len(rollup_calls) == 3
+        # Later ticks never call the model for it again.
+        for _ in range(3):
+            run_one_tier2_step(db_path, LOCAL, ai_name="M", user_name="L",
+                               summarizer=fake, encoder=encode)
+        assert len(fake.calls) == 5
+        assert len([r for r in _artifacts(db_path) if r[0] == CHUNK_SUMMARY_TYPE]) == 2
+
+
+def test_rollup_storage_failure_keeps_the_spend() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "mossling.db"
+        _seed(db_path, {"s-garden": ("garden", 2)})
+
+        def fragile_encoder(text):
+            if "Tone: warm" in text and text.count("We talked") > 1:
+                raise RuntimeError("encoder crashed")
+            return encode(text)
+
+        class TwoTopicRollups(FakeSummarizer):
+            def __call__(self, messages, max_tokens):
+                text, tokens = super().__call__(messages, max_tokens)
+                if "consecutive parts" in messages[-1]["content"]:
+                    return "We talked a lot. We talked more.\nTone: warm", 50
+                return text, tokens
+
+        steps = []
+        for _ in range(20):
+            step = run_one_tier2_step(db_path, LOCAL, ai_name="M", user_name="L",
+                                      summarizer=TwoTopicRollups(), encoder=fragile_encoder)
+            steps.append(step)
+            if not step.get("worked"):
+                break
+        assert [s["reason"] for s in steps].count("rollup_failed") == 3
+        assert steps[-1]["job"]["tokens_used"] == 2 * 100 + 3 * 50
+
+
+def test_partly_failed_renewal_keeps_the_complete_old_generation() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "mossling.db"
+        _seed(db_path, {"s-garden": ("garden", 2), "s-comet": ("comet", 1)})
+        _run_all(db_path, LOCAL, FakeSummarizer())
+
+        class FirstGardenChunkFails(FakeSummarizer):
+            def __call__(self, messages, max_tokens):
+                if "About the garden 0" in messages[-1]["content"]:
+                    raise ValueError("model choked")
+                return super().__call__(messages, max_tokens)
+
+        bigger = Tier2Settings(**{**LOCAL.__dict__, "model": "bigger-local"})
+        steps = _run_all(db_path, bigger, FirstGardenChunkFails())
+        assert steps[-1]["job"]["failed_chunks"] == 1
+        by_session = {}
+        for row in _artifacts(db_path):
+            by_session.setdefault(row[2], set()).add((row[0], row[6]))
+        # The garden chat's old, complete generation (rollup included) survives.
+        assert (ROLLUP_SUMMARY_TYPE, "tiny-local") in by_session["s-garden"]
+        assert (CHUNK_SUMMARY_TYPE, "tiny-local") in by_session["s-garden"]
+        # The fully renewed comet chat moved to the new model only.
+        assert by_session["s-comet"] == {(CHUNK_SUMMARY_TYPE, "bigger-local")}
+
+
 if __name__ == "__main__":
     test_settings_and_gates()
     test_full_run_writes_signed_notes_and_rollups()
     test_unreachable_summarizer_waits_without_spending_attempts()
     test_bad_output_retries_then_completes_with_errors()
-    test_token_cap_pauses_and_raising_it_resumes()
+    test_token_cap_holds_against_dense_text_and_raising_it_resumes()
+    test_a_call_billed_past_its_reservation_stops_the_job()
     test_consent_gate_blocks_any_call()
     test_user_pause_holds_and_resume_continues()
     test_new_conversation_replans_and_reuses_existing_notes()
@@ -384,4 +603,8 @@ if __name__ == "__main__":
     test_engine_runs_summaries_only_when_opted_in()
     test_new_model_generation_replaces_old_notes_when_done()
     test_notes_get_sentence_vectors_so_single_facts_match()
+    test_rejected_requests_wait_without_spending_attempts()
+    test_failing_rollups_are_bounded_and_their_spend_is_kept()
+    test_rollup_storage_failure_keeps_the_spend()
+    test_partly_failed_renewal_keeps_the_complete_old_generation()
     print("[OK] archive summaries")

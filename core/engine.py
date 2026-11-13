@@ -567,7 +567,8 @@ class PulseEngine:
                     job.get("completed_rollups", 0), job.get("total_rollups", 0),
                     job.get("tokens_used", 0),
                 )
-            elif step.get("reason") in {"gated", "token_cap", "summarizer_unavailable"}:
+            elif step.get("reason") in {"gated", "token_cap", "overbilled", "summarizer_unavailable",
+                                        "summarizer_rejected"}:
                 logger.info("Tier 2 archive summaries waiting: %s",
                             self._tier2_status["detail"] or step.get("reason"))
             if not step.get("worked"):

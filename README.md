@@ -412,9 +412,15 @@ Bring your conversation history with you. Pulse can import conversations from pr
   matches it sentence by sentence and drills down to the source messages.
   Turn it on per persona with `enrichment.tier2` in its `config.yaml` (see
   the commented example in the base `config.yaml`). `local` uses any
-  OpenAI-compatible server, such as your own llama-server or a GPU machine
-  on your network, and nothing leaves your network. `api` sends chat text to
-  the provider you name in `consent` and pauses at the approved `token_cap`.
+  OpenAI-compatible server on localhost or a private network address, such
+  as your own llama-server or a GPU machine on your LAN; Pulse refuses any
+  other address, so nothing leaves your network. `api` sends chat text only
+  to the destination named in `consent`: OpenRouter, OpenAI and Anthropic
+  are reached only at their own addresses, and a `custom` server's consent
+  must name its exact origin. Before every call the worker reserves an upper
+  bound on its cost (the text's UTF-8 bytes plus framing and the full output
+  allowance) and pauses rather than pass the approved `token_cap`; if a
+  provider ever bills a call past its reservation, the job stops.
 - Remove an archived conversation while it is still archive-only. Once a future
   live continuation is linked, Pulse refuses that narrow removal path rather
   than silently breaking provenance.

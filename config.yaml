@@ -336,13 +336,19 @@ enrichment:
   idle_after_seconds: 300          # silence before background enrichment runs
   tier2:
     mode: "off"                    # off | local | api
-    # local: any OpenAI-compatible server, e.g. the PC's GPU over the LAN.
-    # Leave endpoint empty to use this persona's own llama-server.
+    # local: any OpenAI-compatible server on localhost or a private LAN address,
+    # e.g. the PC's GPU. Leave endpoint empty to use this persona's own
+    # llama-server (its model file then signs the notes). Public addresses are refused.
     # endpoint: "http://192.168.0.10:8012/v1"
     # model: "gemma-4-12B"
-    # api: your chat text is sent to the provider. consent must name it.
+    # api: your chat text is sent to the provider. consent must name it; named
+    # providers are only reached at their own address. For provider: custom,
+    # consent is the endpoint's origin, e.g. "https://llm.example.com:8443".
     # provider: "openrouter"       # openrouter | openai | anthropic | custom
     # model: "anthropic/claude-haiku-5.5"
     # consent: "openrouter"
-    # token_cap: 600000            # approved model tokens; the worker pauses at it
+    # token_cap: 600000            # approved model tokens. Before each call Pulse
+    #                              # reserves an upper bound (UTF-8 bytes + framing +
+    #                              # full output) and pauses if it won't fit; a call
+    #                              # ever billed past its reserve stops the job.
     # seconds_per_tick: 40         # keep summarizing this long per idle tick

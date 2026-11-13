@@ -973,14 +973,29 @@ Decisions (made in discussion with Lena):
   remote personas, while config already syncs both ways. The job's progress
   stays durable in the database. The provider/consent/cost gates are therefore
   config values, checked before every model call:
-  - `mode`: off, local, or api.
-  - `consent`: must name the API provider, meaning "my chat text goes there".
-  - `token_cap`: the cost approval; the worker pauses at it, and raising it
-    resumes.
+  - `mode`: off, local, or api. `local` only reaches localhost, private-LAN,
+    or link-local addresses (DNS names are resolved and every address must
+    qualify).
+  - `consent`: names the destination, meaning "my chat text goes there".
+    OpenRouter, OpenAI and Anthropic are pinned to their canonical origins,
+    so neither the text nor the provider's key can be redirected. For a
+    `custom` provider, consent must be the endpoint's normalized origin, and
+    a custom server only receives a key named in its own `api_key_env`.
+  - `token_cap`: the cost approval, and a real cap. Before each call the
+    worker reserves an upper bound: the messages' UTF-8 bytes (byte-level
+    BPE emits at least one byte per token, so this holds for emoji, CJK, and
+    code) plus 16 framing tokens per message, 64 per call, and the full
+    output allowance. For English that is ~4x the real cost, so the cap may
+    stop a call or two early, never late. Raising it resumes. As a backstop,
+    a call billed past its reservation stops the job with a sticky pause
+    (`overbilled`) instead of trusting the bound again.
+  - `model` is always required, so every note is signed. On the persona's
+    own llama-server it defaults to the model file's name.
   Changing the provider, endpoint, model, or prompt version plans a new job.
-  When that job finishes, its notes replace the older generation per
-  conversation, so search never shows two generations. Recovery never widens
-  the approved provider.
+  When that job finishes, its notes replace the older generation, but only
+  for conversations it renewed completely (every chunk summarized, no
+  abandoned rollup). A partly failed renewal keeps the complete older notes.
+  Recovery never widens the approved destination.
 - **Voice: the companion's point of view, plain wording, signed.** Notes say
   "we" and "I" (the companion) and name the human. They contain no pet names,
   roleplay, or invented feelings, quote at most two short phrases, and end
@@ -1046,6 +1061,37 @@ not train on API traffic.
 - This dev machine's Python could not verify TLS through the local network
   inspection, so the test run pointed `SSL_CERT_FILE` at an export of the
   Windows root store. Pulse itself is unchanged.
+
+Review fixes (Sol's review, 2026-11-13). Each fix has a test that fails on the
+pre-fix code:
+
+- [P1] **Consent is bound to the destination.** Before the fix,
+  `provider: openai` with a foreign endpoint passed the gate and would have
+  sent the text and the OpenAI key there, and `local` accepted public hosts.
+  The fix is the canonical origins, origin-named consent for custom
+  servers, and the private-address check for `local` described above.
+- [P1] **Rollups have durable attempts**
+  (`legacy_enrichment_rollup_attempts`). Empty output, encoder/storage
+  errors, and non-transport API errors each count one attempt. Spend is
+  committed the moment a call returns, before anything else can fail. After
+  3 attempts the group is abandoned: the conversation keeps its chunk notes,
+  and the job completes with a `failed_rollups` count instead of calling
+  the model every tick.
+- [P2] **Old notes retire only for completely renewed conversations.**
+- [P2] **`token_cap` is a pre-call reservation,** not a threshold. A blocked
+  chunk is handed back without spending an attempt. Sol's follow-up review
+  showed the first reserve (characters / 2) was only a heuristic: a probe
+  went one token over the cap, and the test could not see it because its
+  fake provider billed by the same formula. The reserve is now the
+  byte-based upper bound above, plus the overbilling stop. The test bills
+  independently (one token per UTF-8 byte) on emoji/CJK text. Under the old
+  formula the same run reserves 3,136 tokens for a call billed 14,323.
+- [P2] **Neutral wording and required signing.** The prompt says "never refer
+  to <name> by name or in the third person" (it no longer hardcodes "he"),
+  and every note must carry a model name. Prompt v4.
+- Also: an auth, permission, or unknown-model error from the summarizer is
+  a settings problem, not the chunk's fault. It waits like an outage
+  (`summarizer_rejected`) without burning retries.
 
 Not done yet:
 
