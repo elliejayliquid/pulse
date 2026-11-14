@@ -253,9 +253,12 @@ All `{name}` and `{user_name}` placeholders are resolved automatically. YAML is 
 
 #### Telegram commands
 
+Send `/help` for this list in the chat; the commands also show up in Telegram's `/` menu.
+
 | Command | What it does |
 |---------|--------------|
 | `/start` | Register this chat so the companion can reach you |
+| `/help` | List all commands |
 | `/status` | Show heartbeat interval, away mode, quiet-mode state, LLM status, and active schedules |
 | `/quiet` | Sticky toggle — stop all proactive messages (even while you chat, and across restarts). Send again to resume; check state with `/status` |
 | `/heartbeat` | Run one heartbeat right now (ignores quiet hours and `/quiet`, since you asked for it). If the companion chooses not to message, the bot tells you so |

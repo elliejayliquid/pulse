@@ -14,7 +14,7 @@ import logging
 from pathlib import Path
 import httpx
 import telegramify_markdown
-from telegram import InputFile, Update, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from telegram import BotCommand, InputFile, Update, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from telegram.constants import ParseMode
 from telegram.error import TimedOut
 from telegram.ext import (
@@ -24,6 +24,31 @@ from telegram.ext import (
     CallbackQueryHandler,
     ContextTypes,
     filters,
+)
+
+# Every slash command, in the order /help and Telegram's "/" menu show them:
+# (command, handler method, short menu text, extra /help lines). The handlers,
+# /help and the menu are all built from this, so a new command goes here once.
+COMMANDS = (
+    ("help", "_cmd_help", "List all commands", ()),
+    ("status", "_cmd_status", "Heartbeat, away mode, quiet mode, LLM, schedules", ()),
+    ("quiet", "_cmd_quiet", "Toggle quiet mode: no proactive messages", (
+        "stays on across messages and restarts until you send /quiet again",
+    )),
+    ("heartbeat", "_cmd_heartbeat", "Run one heartbeat now, or set the away mode", (
+        "/heartbeat once | taper | always — away mode, kept across restarts",
+        "/heartbeat default — back to the config setting",
+        "/heartbeat mode — show the current away mode",
+    )),
+    ("remind", "_cmd_remind", "Set a quick reminder: /remind <text>", ()),
+    ("tasks", "_cmd_tasks", "Show the task list", ()),
+    ("tasks_clear", "_cmd_tasks_clear", "Clear the task list", ()),
+    ("garden", "_cmd_garden", "Show the garden (garden skill)", ()),
+    ("retry", "_cmd_retry", "Regenerate the last response", ()),
+    ("resend", "_cmd_resend", "Re-deliver the last reply (no regeneration)", ()),
+    ("timeout", "_cmd_timeout", "Check or clear an active timeout", ()),
+    ("ping", "_cmd_ping", "Is the bot alive? (no LLM call)", ()),
+    ("start", "_cmd_start", "Register this chat", ()),
 )
 
 # Inline keyboard with a single 🔊 button — attached to assistant text
@@ -206,19 +231,9 @@ class TelegramChannel(Channel):
             .build()
         )
 
-        # Command handlers
-        self.app.add_handler(CommandHandler("start", self._cmd_start))
-        self.app.add_handler(CommandHandler("status", self._cmd_status))
-        self.app.add_handler(CommandHandler("quiet", self._cmd_quiet))
-        self.app.add_handler(CommandHandler("heartbeat", self._cmd_heartbeat))
-        self.app.add_handler(CommandHandler("remind", self._cmd_remind))
-        self.app.add_handler(CommandHandler("ping", self._cmd_ping))
-        self.app.add_handler(CommandHandler("tasks", self._cmd_tasks))
-        self.app.add_handler(CommandHandler("tasks_clear", self._cmd_tasks_clear))
-        self.app.add_handler(CommandHandler("garden", self._cmd_garden))
-        self.app.add_handler(CommandHandler("retry", self._cmd_retry))
-        self.app.add_handler(CommandHandler("resend", self._cmd_resend))
-        self.app.add_handler(CommandHandler("timeout", self._cmd_timeout))
+        # Command handlers — one per COMMANDS entry
+        for command, method, _menu, _extra in COMMANDS:
+            self.app.add_handler(CommandHandler(command, getattr(self, method)))
 
         # Message handler — all regular text messages
         self.app.add_handler(MessageHandler(
@@ -270,6 +285,15 @@ class TelegramChannel(Channel):
         )
 
         logger.info("Telegram bot started and polling for messages!")
+
+        # Fill Telegram's "/" autocomplete menu. Cosmetic: a failure is logged
+        # and the bot carries on.
+        try:
+            await self.app.bot.set_my_commands(
+                [BotCommand(command, menu) for command, _m, menu, _e in COMMANDS]
+            )
+        except Exception as e:
+            logger.warning(f"Couldn't set the Telegram command menu: {e}")
 
     def _escape_action_asterisks(self, text: str) -> str:
         """Escape roleplay action asterisks so they render as literal *text*.
@@ -818,14 +842,21 @@ class TelegramChannel(Channel):
         await update.message.reply_text(
             f"Hey! {self._ai_name} here. I'm connected and ready to chat.\n"
             "Just message me anytime. I'll also send you proactive check-ins!\n\n"
-            "Commands:\n"
-            "/status — see what I'm up to\n"
-            "/tasks — view your task list\n"
-            "/remind <text> — set a quick reminder\n"
-            "/retry — regenerate the last response\n"
-            "/resend — re-deliver the last reply (no regeneration)\n"
-            "/quiet — toggle quiet mode"
+            "Send /help to see all my commands."
         )
+
+    @staticmethod
+    def _help_text() -> str:
+        """The /help listing, built from COMMANDS."""
+        lines = ["Commands:"]
+        for command, _method, menu, extra in COMMANDS:
+            lines.append(f"/{command} — {menu}")
+            lines.extend(f"    {line}" for line in extra)
+        return "\n".join(lines)
+
+    async def _cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Handle /help — list every command."""
+        await update.message.reply_text(self._help_text())
 
     async def _cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle /status — show current Pulse status."""
