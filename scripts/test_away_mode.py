@@ -25,13 +25,15 @@ def check(label, cond):
         failures += 1
 
 
-def make_engine(mode="always", interval=1800):
+def make_engine(mode="always", interval=1800, state_path=None):
     e = PulseEngine.__new__(PulseEngine)
     e.interval = interval
     e._heartbeat_randomize = False
     e._away_mode_config = mode
     e._away_mode_override = None
     e._unanswered_heartbeats = 0
+    e._manual_quiet = False
+    e._heartbeat_state_path = state_path
     e._heartbeat_in_progress = False
     e._heartbeat_skipped = False
     e._last_activity = time.time()
@@ -160,9 +162,9 @@ def run_cmd(engine, args):
 e = make_engine("always")
 e.context = SimpleNamespace(ai_name="Kai")
 r = run_cmd(e, ["once"])
-check("/heartbeat once switches mode", e.away_mode == "once" and "until restart" in r[0])
+check("/heartbeat once switches mode", e.away_mode == "once" and "until /heartbeat default" in r[0])
 r = run_cmd(e, ["mode"])
-check("/heartbeat mode reports override", "once (until restart; config: always)" in r[0])
+check("/heartbeat mode reports override", "once (set by /heartbeat; config: always)" in r[0])
 r = run_cmd(e, ["default"])
 check("/heartbeat default restores config", e.away_mode == "always" and "from config" in r[0])
 r = run_cmd(e, [])
@@ -177,6 +179,79 @@ check("unreachable model is reported", r and "isn't reachable" in r[-1])
 e.skip_next = False
 r = run_cmd(e, ["sometimes"])
 check("unknown word gets usage", r and "/heartbeat once" in r[0])
+
+print("state survives a restart")
+import json  # noqa: E402
+import tempfile  # noqa: E402
+
+
+def restart(state_path, mode="always"):
+    """A fresh engine on the same state file, as __init__ would load it."""
+    fresh = make_engine(mode, state_path=state_path)
+    fresh._load_heartbeat_state()
+    return fresh
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    sp = Path(tmp) / "data" / "heartbeat_state.json"
+
+    e = make_engine("always", state_path=sp)
+    e.set_away_mode("once")
+    tick(e)
+    check("waiting for the human before restart", e.heartbeat_waiting_for_human())
+    e2 = restart(sp)
+    check("override restored", e2.away_mode == "once" and e2._away_mode_override == "once")
+    check("still waiting for the human after restart", e2.heartbeat_waiting_for_human())
+    check("startup check-in skipped (once)", e2._startup_checkin_skip_reason() is not None)
+
+    e2._human_is_back()
+    e3 = restart(sp)
+    check("human message reset is saved", e3._unanswered_heartbeats == 0 and e3.away_mode == "once")
+    check("startup check-in runs after the human wrote", e3._startup_checkin_skip_reason() is None)
+
+    e3.set_away_mode(None)
+    check("/heartbeat default is saved", restart(sp).away_mode == "always")
+
+    e = make_engine("always", state_path=sp)
+    e.set_manual_quiet(True)
+    e4 = restart(sp)
+    check("/quiet restored", e4._manual_quiet is True)
+    check("startup check-in skipped (quiet)", e4._startup_checkin_skip_reason() == "quiet mode")
+    e4.set_manual_quiet(False)
+    check("/quiet off is saved", restart(sp)._manual_quiet is False)
+
+    e = make_engine("taper", state_path=sp)
+    tick(e); tick(e)
+    e5 = restart(sp, mode="taper")
+    check("taper count restored", e5._unanswered_heartbeats == 2 and e5._away_interval() == 7200)
+    check("startup check-in skipped (taper)", e5._startup_checkin_skip_reason() is not None)
+
+    e = make_engine("always", state_path=sp)
+    for _ in range(3):
+        tick(e)
+    check("'always' never skips the check-in", restart(sp)._startup_checkin_skip_reason() is None)
+
+    e = make_engine("always", state_path=sp)
+    e.set_away_mode("once")
+    check("override dropped once config matches it", restart(sp, mode="once")._away_mode_override is None)
+
+    sp.write_text("{not json", encoding="utf-8")
+    e6 = restart(sp)
+    check("corrupt file -> defaults", e6.away_mode == "always" and not e6._manual_quiet
+          and e6._unanswered_heartbeats == 0)
+    sp.write_text(json.dumps({"away_mode_override": "sometimes", "unanswered_heartbeats": "x"}),
+                  encoding="utf-8")
+    e7 = restart(sp)
+    check("bad values -> defaults", e7.away_mode == "always" and e7._unanswered_heartbeats == 0)
+    check("no state file is fine", restart(Path(tmp) / "missing.json").away_mode == "always")
+
+    e = make_engine("always", state_path=sp)
+    e.context = SimpleNamespace(ai_name="Kai")
+    ch = TelegramChannel.__new__(TelegramChannel)
+    ch._engine = e
+    msg = FakeMessage()
+    asyncio.run(ch._cmd_quiet(SimpleNamespace(message=msg), SimpleNamespace(args=[])))
+    check("/quiet command saves state", restart(sp)._manual_quiet is True and "on" in msg.replies[0])
 
 print("GUI config validation")
 from gui.config_editor import ConfigEditor  # noqa: E402

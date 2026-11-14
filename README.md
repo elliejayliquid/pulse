@@ -257,9 +257,9 @@ All `{name}` and `{user_name}` placeholders are resolved automatically. YAML is 
 |---------|--------------|
 | `/start` | Register this chat so the companion can reach you |
 | `/status` | Show heartbeat interval, away mode, quiet-mode state, LLM status, and active schedules |
-| `/quiet` | Sticky toggle — stop all proactive messages (even while you chat). Send again to resume; check state with `/status` |
+| `/quiet` | Sticky toggle — stop all proactive messages (even while you chat, and across restarts). Send again to resume; check state with `/status` |
 | `/heartbeat` | Run one heartbeat right now (ignores quiet hours and `/quiet`, since you asked for it). If the companion chooses not to message, the bot tells you so |
-| `/heartbeat once` \| `taper` \| `always` | Switch the [away mode](#heartbeat-configyaml) until restart; `/heartbeat default` goes back to the config setting, `/heartbeat mode` shows it |
+| `/heartbeat once` \| `taper` \| `always` | Switch the [away mode](#heartbeat-configyaml) (kept across restarts); `/heartbeat default` goes back to the config setting, `/heartbeat mode` shows it |
 | `/ping` | Instant "is the bot alive?" check (no LLM call) |
 | `/remind <text>` | Quick reminder via the scheduler |
 | `/tasks`, `/tasks_clear` | Show or clear the companion's task list |

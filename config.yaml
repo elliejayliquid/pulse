@@ -110,7 +110,8 @@ heartbeat:
   #   "once"   = one heartbeat after the human goes quiet, then none until they write
   # Any human message, or /heartbeat in Telegram, starts heartbeats fresh.
   # Telegram: /heartbeat runs one now (ignores quiet hours); /heartbeat once |
-  # taper | always switches the mode until restart; /heartbeat default goes back.
+  # taper | always switches the mode (kept across restarts, like /quiet, in
+  # data/heartbeat_state.json); /heartbeat default goes back.
   away_mode: "always"
   # Open-ended heartbeats get a small direct-access tool shelf. A persona can
   # replace this list in personas/<name>/config.yaml with its own favorites.

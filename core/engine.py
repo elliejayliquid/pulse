@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 # heartbeat.away_mode values (see PulseEngine.__init__)
 AWAY_MODES = ("always", "taper", "once")
+HEARTBEAT_STATE_FILE = "heartbeat_state.json"
 # Taper doubles the wait per unanswered heartbeat, capped so a long absence
 # still gets an occasional heartbeat instead of drifting off to days.
 TAPER_MAX_DOUBLINGS = 5            # 30 min interval -> at most 16 h
@@ -205,8 +206,8 @@ class PulseEngine:
         #   always: fire every interval (default, the classic behaviour)
         #   taper:  each unanswered heartbeat waits twice as long as the last
         #   once:   one heartbeat, then none until the human writes again
-        # /heartbeat <mode> overrides it until restart. A human message (or a
-        # manual /heartbeat) resets the unanswered count.
+        # /heartbeat <mode> overrides it until /heartbeat default. A human
+        # message (or a manual /heartbeat) resets the unanswered count.
         raw_away = str(heartbeat_config.get("away_mode", "always") or "always").strip().lower()
         if raw_away not in AWAY_MODES:
             logger.warning(f"heartbeat.away_mode '{raw_away}' is not one of {AWAY_MODES}; using 'always'")
@@ -214,6 +215,16 @@ class PulseEngine:
         self._away_mode_config = raw_away
         self._away_mode_override: str | None = None
         self._unanswered_heartbeats = 0
+        self._manual_quiet = False  # /quiet sticky toggle — only /quiet clears it
+        # The /heartbeat override, the unanswered count and /quiet survive
+        # restarts (deploys, a libc update bouncing the unit at 6am): they live
+        # in data/heartbeat_state.json and are loaded back here.
+        state_path = config.get("paths", {}).get("heartbeat_state")
+        persona_dir = config.get("_persona_dir")
+        if not state_path and persona_dir:
+            state_path = str(Path(persona_dir) / "data" / HEARTBEAT_STATE_FILE)
+        self._heartbeat_state_path = Path(state_path) if state_path else None
+        self._load_heartbeat_state()
         self._heartbeat_in_progress = False
         self._heartbeat_skipped = False
 
@@ -252,7 +263,6 @@ class PulseEngine:
         self._last_tick_summary = None
         self._last_error = None
         self._tts_ready = True
-        self._manual_quiet = False  # /quiet sticky toggle — only /quiet clears it
 
         enrichment_config = config.get("enrichment", {})
         self._enrichment_idle_seconds = max(
@@ -355,17 +365,77 @@ class PulseEngine:
         return self._away_mode_override or self._away_mode_config
 
     def set_away_mode(self, mode: str | None) -> str:
-        """Override the away mode until restart (None = back to the config value).
+        """Override the away mode (None = back to the config value).
 
-        Returns the mode now in effect.
+        The override is saved, so it outlasts restarts. Returns the mode now
+        in effect.
         """
         if mode is not None and mode not in AWAY_MODES:
             raise ValueError(f"away mode must be one of {AWAY_MODES}")
         self._away_mode_override = None if mode == self._away_mode_config else mode
         logger.info(f"Away mode: {self.away_mode}"
-                    + (" (override until restart)" if self._away_mode_override else " (config)"))
+                    + (" (override)" if self._away_mode_override else " (config)"))
+        self._save_heartbeat_state()
         self._update_next_heartbeat_target()
         return self.away_mode
+
+    def set_manual_quiet(self, on: bool) -> bool:
+        """Turn /quiet mode on or off. Saved, so it outlasts restarts."""
+        self._manual_quiet = bool(on)
+        logger.info(f"Quiet mode {'on' if self._manual_quiet else 'off'}")
+        self._save_heartbeat_state()
+        return self._manual_quiet
+
+    def _load_heartbeat_state(self) -> None:
+        """Restore /heartbeat override, unanswered count and /quiet from disk.
+
+        A missing or unreadable file just means the defaults. An override that
+        is no longer valid, or now matches the config, is dropped.
+        """
+        path = getattr(self, "_heartbeat_state_path", None)
+        if not path or not path.is_file():
+            return
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            logger.warning(f"Couldn't read {path.name} ({e}); heartbeat state starts fresh")
+            return
+        if not isinstance(state, dict):
+            return
+        override = state.get("away_mode_override")
+        if override in AWAY_MODES and override != self._away_mode_config:
+            self._away_mode_override = override
+        try:
+            self._unanswered_heartbeats = max(0, int(state.get("unanswered_heartbeats") or 0))
+        except (TypeError, ValueError):
+            self._unanswered_heartbeats = 0
+        self._manual_quiet = bool(state.get("manual_quiet", False))
+        if self._away_mode_override or self._manual_quiet or self._unanswered_heartbeats:
+            logger.info(
+                f"Restored heartbeat state: away mode {self.away_mode}"
+                + (" (override)" if self._away_mode_override else "")
+                + f", {self._unanswered_heartbeats} unanswered"
+                + (", quiet mode on" if self._manual_quiet else "")
+            )
+
+    def _save_heartbeat_state(self) -> None:
+        """Atomically write the heartbeat state. Never raises."""
+        path = getattr(self, "_heartbeat_state_path", None)
+        if not path:
+            return
+        state = {
+            "away_mode_override": self._away_mode_override,
+            "unanswered_heartbeats": self._unanswered_heartbeats,
+            "manual_quiet": self._manual_quiet,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+            tmp.replace(path)
+        except OSError as e:
+            logger.warning(f"Couldn't save {path.name}: {e}")
 
     def _away_interval(self) -> int | None:
         """Seconds of silence before the next automatic heartbeat.
@@ -391,7 +461,20 @@ class PulseEngine:
         """A human message or manual /heartbeat: heartbeats start fresh."""
         if self._unanswered_heartbeats:
             logger.info(f"Human is back after {self._unanswered_heartbeats} unanswered heartbeat(s)")
-        self._unanswered_heartbeats = 0
+            self._unanswered_heartbeats = 0
+            self._save_heartbeat_state()
+
+    def _startup_checkin_skip_reason(self) -> str | None:
+        """Why the startup check-in should stay silent, or None to run it.
+
+        /quiet, or an away mode that is holding back (once: waiting; taper:
+        stretched out) with heartbeats still unanswered.
+        """
+        if self._manual_quiet:
+            return "quiet mode"
+        if self.away_mode != "always" and self._unanswered_heartbeats > 0:
+            return f"away mode '{self.away_mode}', {self._unanswered_heartbeats} unanswered"
+        return None
 
     def heartbeat_waiting_for_human(self) -> bool:
         """True when away mode has paused automatic heartbeats until the human writes."""
@@ -419,6 +502,7 @@ class PulseEngine:
             self._last_tick_summary = (response.message or "")[:120] if response else None
             if not manual and not self._heartbeat_skipped:
                 self._unanswered_heartbeats += 1
+                self._save_heartbeat_state()
                 if self.away_mode != "always":
                     logger.info(f"Unanswered heartbeats: {self._unanswered_heartbeats} (away mode: {self.away_mode})")
             self.interval = self._roll_heartbeat_interval()
@@ -1095,9 +1179,9 @@ class PulseEngine:
         self._human_is_back()
         self._mark_activity()
         self._last_conversation_at = time.time()
-        # Manual quiet mode is sticky: it stays on across messages so the
-        # companion can chat without free-think ticks. Only /quiet again
-        # (or a restart) turns it back off.
+        # Manual quiet mode is sticky: it stays on across messages and
+        # restarts so the companion can chat without free-think ticks. Only
+        # /quiet again turns it back off.
 
         # Check timeout state
         timeout_state = self._check_timeout_state()
@@ -1750,11 +1834,19 @@ class PulseEngine:
         # Start the silence clock — heartbeat fires after interval_minutes of no activity
         self._mark_activity()
 
-        # Optional startup check-in
+        # Optional startup check-in. Skipped when the restored state says the
+        # human asked for silence (/quiet) or away mode is holding back
+        # (once: waiting; taper: stretched out) — a restart they didn't ask
+        # for shouldn't wake the companion up.
         if self.startup_checkin:
-            logger.info("Running startup check-in...")
-            await self._check_due_tasks()
-            await self.run_heartbeat_tick()
+            reason = self._startup_checkin_skip_reason()
+            if reason:
+                logger.info(f"Skipping startup check-in ({reason}).")
+                await self._check_due_tasks()
+            else:
+                logger.info("Running startup check-in...")
+                await self._check_due_tasks()
+                await self.run_heartbeat_tick()
         self._write_runtime_status()
 
         # Main loop — wake up every 60s to check schedules,

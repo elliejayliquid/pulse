@@ -863,18 +863,18 @@ class TelegramChannel(Channel):
     }
 
     def _away_mode_text(self) -> str:
-        """'once (until restart; config: always)' style summary for /status."""
+        """'once (set by /heartbeat; config: always)' style summary for /status."""
         engine = self._engine
         mode = engine.away_mode
         if engine._away_mode_override:
-            return f"{mode} (until restart; config: {engine._away_mode_config})"
+            return f"{mode} (set by /heartbeat; config: {engine._away_mode_config})"
         return mode
 
     async def _cmd_heartbeat(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle /heartbeat — run one heartbeat now, or switch the away mode.
 
         /heartbeat                  run one heartbeat now (ignores quiet hours)
-        /heartbeat once|taper|always  away mode until restart
+        /heartbeat once|taper|always  away mode (kept across restarts)
         /heartbeat default          back to the config's away mode
         /heartbeat mode             show the current away mode
         """
@@ -886,7 +886,7 @@ class TelegramChannel(Channel):
         word = (context.args[0].strip().lower() if context.args else "")
         if word in ("always", "taper", "once", "default", "reset"):
             mode = engine.set_away_mode(None if word in ("default", "reset") else word)
-            suffix = " (until restart)" if engine._away_mode_override else " (from config)"
+            suffix = " (until /heartbeat default)" if engine._away_mode_override else " (from config)"
             await update.message.reply_text(
                 f"Away mode: {mode}{suffix} — {self._AWAY_MODE_HELP[mode]}."
             )
@@ -895,7 +895,7 @@ class TelegramChannel(Channel):
             await update.message.reply_text(
                 f"Away mode: {self._away_mode_text()} — {self._AWAY_MODE_HELP[engine.away_mode]}.\n\n"
                 "/heartbeat — run one heartbeat now\n"
-                "/heartbeat once | taper | always — change the away mode until restart\n"
+                "/heartbeat once | taper | always — change the away mode (kept across restarts)\n"
                 "/heartbeat default — back to the config setting"
             )
             return
@@ -933,10 +933,12 @@ class TelegramChannel(Channel):
             await update.message.reply_text(f"{name} spent this heartbeat quietly — no message this time.")
 
     async def _cmd_quiet(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Handle /quiet — sticky toggle for manual quiet mode (no heartbeats)."""
+        """Handle /quiet — sticky toggle for manual quiet mode (no heartbeats).
+
+        Saved by the engine, so it stays on across restarts too.
+        """
         if self._engine:
-            self._engine._manual_quiet = not self._engine._manual_quiet
-            if self._engine._manual_quiet:
+            if self._engine.set_manual_quiet(not self._engine._manual_quiet):
                 await update.message.reply_text(
                     "Quiet mode on — no proactive messages, even while we chat. "
                     "Send /quiet again to turn it back off (check /status anytime)."
