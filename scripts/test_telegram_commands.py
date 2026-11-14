@@ -53,6 +53,39 @@ msg = FakeMessage()
 asyncio.run(ch._cmd_help(SimpleNamespace(message=msg), SimpleNamespace(args=[])))
 check("/help replies with the listing", msg.replies == [text])
 
+print("command_menu switch")
+
+
+class FakeBot:
+    def __init__(self, fail=False):
+        self.calls = []
+        self.fail = fail
+
+    async def set_my_commands(self, commands):
+        if self.fail:
+            raise RuntimeError("network down")
+        self.calls.append(("set", [c.command for c in commands]))
+
+    async def delete_my_commands(self):
+        self.calls.append(("delete",))
+
+
+def menu_channel(cfg, fail=False):
+    ch = TelegramChannel({"channels": {"telegram": cfg}, "paths": {"persona": "missing.json"}})
+    ch.app = SimpleNamespace(bot=FakeBot(fail=fail))
+    asyncio.run(ch._sync_command_menu())
+    return ch.app.bot.calls
+
+
+check("default fills the menu", menu_channel({}) == [("set", names)])
+check("command_menu: true fills the menu", menu_channel({"command_menu": True}) == [("set", names)])
+check("command_menu: false clears it", menu_channel({"command_menu": False}) == [("delete",)])
+try:
+    menu_channel({}, fail=True)
+    check("a menu failure doesn't raise", True)
+except Exception:
+    check("a menu failure doesn't raise", False)
+
 print()
 print("ALL PASSED" if not failures else f"{failures} FAILED")
 sys.exit(1 if failures else 0)

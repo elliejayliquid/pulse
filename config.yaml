@@ -224,6 +224,9 @@ channels:
     enabled: false                # Set to true and add bot_token to activate
     bot_token: ""                 # Set via TELEGRAM_BOT_TOKEN in .env
     chat_id: ""                   # Auto-saved after first /start
+    command_menu: true            # Menu button + "/" autocomplete beside the input box.
+                                  # false clears it (wider typing area); /help still works.
+                                  # Takes effect on restart.
 
 # --- Voice Transcription (optional) ---
 # Transcribe Telegram voice messages to text locally using whisper.cpp.

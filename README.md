@@ -253,7 +253,7 @@ All `{name}` and `{user_name}` placeholders are resolved automatically. YAML is 
 
 #### Telegram commands
 
-Send `/help` for this list in the chat; the commands also show up in Telegram's `/` menu.
+Send `/help` for this list in the chat; the commands also show up in Telegram's `/` menu. Prefer a wider typing box? Set `channels.telegram.command_menu: false` (per persona if you like) and restart: the Menu button goes away, `/help` stays.
 
 | Command | What it does |
 |---------|--------------|

@@ -133,6 +133,9 @@ class TelegramChannel(Channel):
         tg_config = config.get("channels", {}).get("telegram", {})
         self.bot_token = tg_config.get("bot_token", "")
         self.chat_id = tg_config.get("chat_id", "")  # User's chat ID (set after first /start)
+        # Telegram's "/" command menu (the Menu button left of the input box).
+        # Off = clear it at startup: Telegram keeps a set list server-side.
+        self._command_menu = bool(tg_config.get("command_menu", True))
         self.app = None
         # Set of message_ids currently being synthesized via the 🔊 button.
         # Prevents concurrent synthesis on the same message (double-taps) while
@@ -286,14 +289,24 @@ class TelegramChannel(Channel):
 
         logger.info("Telegram bot started and polling for messages!")
 
-        # Fill Telegram's "/" autocomplete menu. Cosmetic: a failure is logged
-        # and the bot carries on.
+        await self._sync_command_menu()
+
+    async def _sync_command_menu(self) -> None:
+        """Fill Telegram's "/" menu, or clear it when channels.telegram.command_menu
+        is off. Clearing is needed because Telegram remembers a list once set:
+        an empty list is what removes the Menu button. Cosmetic either way, so a
+        failure is logged and the bot carries on. /help works regardless.
+        """
         try:
-            await self.app.bot.set_my_commands(
-                [BotCommand(command, menu) for command, _m, menu, _e in COMMANDS]
-            )
+            if self._command_menu:
+                await self.app.bot.set_my_commands(
+                    [BotCommand(command, menu) for command, _m, menu, _e in COMMANDS]
+                )
+            else:
+                await self.app.bot.delete_my_commands()
+                logger.info("Telegram command menu off (channels.telegram.command_menu: false)")
         except Exception as e:
-            logger.warning(f"Couldn't set the Telegram command menu: {e}")
+            logger.warning(f"Couldn't update the Telegram command menu: {e}")
 
     def _escape_action_asterisks(self, text: str) -> str:
         """Escape roleplay action asterisks so they render as literal *text*.
