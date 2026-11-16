@@ -10,13 +10,16 @@ Uses python-telegram-bot (async version).
 
 import asyncio
 import base64
+import json
 import logging
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import httpx
 import telegramify_markdown
 from telegram import BotCommand, InputFile, Update, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from telegram.constants import ParseMode
-from telegram.error import TimedOut
+from telegram.error import BadRequest, TimedOut
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -68,6 +71,14 @@ _VOICE_REVIEW_HINT = "\n\n_Reply to this message to edit_"
 from channels.base import Channel
 
 logger = logging.getLogger(__name__)
+
+# Waits between retries of a proactive send (heartbeat note, reminder) that
+# provably never reached Telegram. See TelegramChannel._proactive_call.
+_PROACTIVE_RETRY_DELAYS = (3, 10, 30)
+
+# A reminder still undelivered after this long is dropped from the outbox
+# (logged as an ERROR) rather than arriving a day late.
+OUTBOX_MAX_AGE = timedelta(hours=24)
 
 
 def _exception_chain(error: BaseException):
@@ -144,6 +155,11 @@ class TelegramChannel(Channel):
         self._tts_in_flight: set[int] = set()
         self._engine = None  # Set by engine after init
         self._chat_id_file = config.get("paths", {}).get("telegram_chat_id", "")
+        # Durable outbox for reminders that couldn't be delivered (see flush_outbox).
+        outbox = config.get("paths", {}).get("telegram_outbox")
+        if not outbox and config.get("_persona_dir"):
+            outbox = str(Path(config["_persona_dir"]) / "data" / "telegram_outbox.json")
+        self._outbox_path = Path(outbox) if outbox else None
         self._transcriber = None
         voice_cfg = config.get("voice", {})
         if voice_cfg.get("enabled", False):
@@ -349,68 +365,241 @@ class TelegramChannel(Channel):
             logger.debug(f"Markdown conversion skipped: {e}")
             return text, None
 
-    async def send(self, message: str, **kwargs) -> int | None:
+    async def send(self, message: str, queue_on_failure: bool = False, **kwargs) -> int | None:
         """Send a message to the user via Telegram.
 
         Used by the engine for proactive messages (heartbeat, scheduled tasks).
         Automatically converts markdown to Telegram MarkdownV2 with fallback.
+        Network blips are retried while that's provably safe (see
+        _proactive_call), so a reminder isn't lost to one failed connect.
+
+        With queue_on_failure (scheduled reminders), a message that still
+        didn't get through is put in the durable outbox and delivered late,
+        marked as delayed, by flush_outbox() once Telegram is reachable.
         """
         if not self.app or not self.chat_id:
             logger.warning("Telegram: no chat_id yet. User needs to /start the bot first.")
             return None
 
-        try:
-            voice_markup = self._voice_markup()
-            converted, parse_mode = self._convert_markdown(message)
-            send_text = converted
+        status, msg_id, undelivered = await self._deliver(message)
+        if status == "sent":
+            logger.info(f"Telegram message sent: {message[:50]}...")
+        elif status == "failed" and queue_on_failure:
+            self._queue_outbox(undelivered)
+        return msg_id
 
-            # Telegram has a 4096 char limit per message
-            if len(send_text) > 4000:
-                # Skip markdown for long messages to avoid breaking format mid-tag
-                chunks = [message[i:i+4000] for i in range(0, len(message), 4000)]
-                last_idx = len(chunks) - 1
-                last_sent = None
-                for i, chunk in enumerate(chunks):
-                    last_sent = await self.app.bot.send_message(
-                        chat_id=self.chat_id,
-                        text=chunk,
-                        reply_markup=voice_markup if i == last_idx else None,
-                    )
-                return last_sent.message_id if last_sent else None
-            else:
+    async def _deliver(self, message: str, retry: bool = True) -> tuple[str, int | None, str]:
+        """Send one text message (split if long) and say how it went.
+
+        Returns (status, message_id, undelivered_text). status is:
+          "sent"      - Telegram accepted every chunk
+          "uncertain" - a read/write timeout after the request went out;
+                        it may well have arrived, so it's never resent
+          "failed"    - a network failure left undelivered_text unsent (only
+                        the chunks not yet sent, so a resend can't duplicate
+                        the ones that did arrive)
+          "rejected"  - Telegram refused it (bad request); resending won't help
+        """
+        voice_markup = self._voice_markup()
+        converted, parse_mode = self._convert_markdown(message)
+        # Telegram has a 4096 char limit per message
+        if len(converted) > 4000:
+            # Skip markdown for long messages to avoid breaking format mid-tag
+            chunks = [message[i:i+4000] for i in range(0, len(message), 4000)]
+            parse_mode = None
+        else:
+            chunks = [converted]
+        last_idx = len(chunks) - 1
+        last_sent = None
+
+        def send_call(text, mode, markup):
+            return lambda: self.app.bot.send_message(
+                chat_id=self.chat_id,
+                text=text,
+                parse_mode=mode,
+                reply_markup=markup,
+                read_timeout=30, write_timeout=30,
+                connect_timeout=15, pool_timeout=15,
+            )
+
+        sent_chunks = 0
+        try:
+            for i, chunk in enumerate(chunks):
+                markup = voice_markup if i == last_idx else None
                 try:
-                    sent_msg = await self.app.bot.send_message(
-                        chat_id=self.chat_id,
-                        text=send_text,
-                        parse_mode=parse_mode,
-                        reply_markup=voice_markup,
-                    )
-                    logger.info(f"Telegram message sent: {message[:50]}...")
-                    return sent_msg.message_id
+                    last_sent = await self._proactive_call(
+                        "message", send_call(chunk, parse_mode, markup), retry=retry)
                 except Exception as e:
-                    if _delivery_timed_out(e) and not _definitely_not_delivered(e):
-                        # A read/write timeout can happen after Telegram accepted
-                        # the message. Sending plain text as a fallback here would
-                        # create a second, identical Telegram message.
-                        logger.warning(
-                            "Telegram message delivery uncertain after timeout; "
-                            "not sending a fallback to avoid a duplicate."
-                        )
-                        return None
                     if parse_mode and "parse" in str(e).lower():
                         logger.warning("MarkdownV2 send failed, falling back to plain text")
-                        sent_msg = await self.app.bot.send_message(
-                            chat_id=self.chat_id,
-                            text=message,
-                            reply_markup=voice_markup,
-                        )
-                        logger.info(f"Telegram message sent: {message[:50]}...")
-                        return sent_msg.message_id
+                        last_sent = await self._proactive_call(
+                            "message", send_call(message, None, markup), retry=retry)
                     else:
                         raise
+                sent_chunks += 1
         except Exception as e:
-            logger.error(f"Telegram send failed: {e}")
-            return None
+            msg_id = last_sent.message_id if last_sent else None
+            if _delivery_timed_out(e) and not _definitely_not_delivered(e):
+                # A read/write timeout can happen after Telegram accepted the
+                # message, and sendMessage has no idempotency key: resending
+                # here is how duplicates happen.
+                logger.warning(
+                    "Telegram message delivery uncertain after timeout; "
+                    "not resending to avoid a duplicate."
+                )
+                return "uncertain", msg_id, ""
+            undelivered = message if len(chunks) == 1 else "".join(chunks[sent_chunks:])
+            if isinstance(e, BadRequest):
+                logger.error(f"Telegram refused the message: {e!r} — {message[:80]!r}")
+                return "rejected", msg_id, undelivered
+            logger.error(f"Telegram send failed, message not delivered: {e!r} — {message[:80]!r}")
+            return "failed", msg_id, undelivered
+        return "sent", (last_sent.message_id if last_sent else None), ""
+
+    # --- Outbox: reminders that couldn't be delivered yet ---
+    #
+    # A JSON list in the persona's data dir, so a queued reminder survives a
+    # restart. Only the engine loop touches it (queued from _check_due_tasks,
+    # flushed every 60s), and each read-modify-write below is synchronous,
+    # so no lock is needed.
+
+    def _load_outbox(self) -> list[dict]:
+        if not self._outbox_path or not self._outbox_path.exists():
+            return []
+        try:
+            items = json.loads(self._outbox_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            logger.error(f"Couldn't read the Telegram outbox {self._outbox_path}: {e}")
+            return []
+        if not isinstance(items, list):
+            return []
+        return [i for i in items if isinstance(i, dict) and i.get("text")]
+
+    def _save_outbox(self, items: list[dict]) -> None:
+        if not self._outbox_path:
+            return
+        try:
+            if not items:
+                self._outbox_path.unlink(missing_ok=True)
+                return
+            self._outbox_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._outbox_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self._outbox_path)
+        except OSError as e:
+            logger.error(f"Couldn't write the Telegram outbox {self._outbox_path}: {e}")
+
+    def _queue_outbox(self, text: str) -> None:
+        if not self._outbox_path:
+            logger.error(f"No outbox path; undelivered message lost: {text[:80]!r}")
+            return
+        items = self._load_outbox()
+        items.append({
+            "id": uuid.uuid4().hex,
+            "text": text,
+            "queued_at": datetime.now(timezone.utc).isoformat(),
+            "attempts": 0,
+        })
+        self._save_outbox(items)
+        logger.warning(
+            f"Telegram outbox: queued an undelivered reminder ({len(items)} waiting); "
+            f"it will be sent, marked as delayed, once Telegram is reachable."
+        )
+
+    @staticmethod
+    def _delayed_prefix(queued_at: datetime) -> str:
+        local = queued_at.astimezone()
+        today = datetime.now().astimezone().date()
+        when = local.strftime("%H:%M") if local.date() == today else local.strftime("%a %H:%M")
+        return f"⏰ (delayed — meant for {when})\n\n"
+
+    async def flush_outbox(self) -> int:
+        """Deliver queued reminders, oldest first. Returns how many went out.
+
+        Called by the engine every 60s. One attempt per item per call (the
+        next call is the retry), and it stops at the first network failure
+        so a dead connection isn't hammered. "Uncertain" counts as sent.
+        Items older than OUTBOX_MAX_AGE are dropped with an ERROR: a day-old
+        "take your pill now" does more harm than good.
+        """
+        if not self.app or not self.chat_id:
+            return 0
+        items = self._load_outbox()
+        if not items:
+            return 0
+        now = datetime.now(timezone.utc)
+        done: set = set()
+        attempted: set = set()
+        delivered = 0
+        for item in items:
+            try:
+                queued_at = datetime.fromisoformat(item["queued_at"])
+            except (KeyError, TypeError, ValueError):
+                queued_at = now
+            if now - queued_at > OUTBOX_MAX_AGE:
+                logger.error(
+                    f"Telegram outbox: dropping a reminder undelivered for over "
+                    f"{OUTBOX_MAX_AGE.total_seconds() / 3600:.0f}h: {item['text'][:80]!r}"
+                )
+                done.add(item.get("id"))
+                continue
+            text = self._delayed_prefix(queued_at) + item["text"]
+            status, _, _ = await self._deliver(text, retry=False)
+            attempted.add(item.get("id"))
+            if status == "failed":
+                break
+            done.add(item.get("id"))
+            if status in ("sent", "uncertain"):
+                delivered += 1
+                logger.info(f"Telegram outbox: delivered a delayed reminder: {item['text'][:50]}...")
+        # Re-read before writing, so anything queued meanwhile is kept.
+        remaining = []
+        for item in self._load_outbox():
+            if item.get("id") in done:
+                continue
+            if item.get("id") in attempted:
+                item["attempts"] = int(item.get("attempts") or 0) + 1
+            remaining.append(item)
+        self._save_outbox(remaining)
+        return delivered
+
+    async def _proactive_call(self, what: str, call, retry: bool = True):
+        """Run one proactive Bot API call, retrying only when that's safe.
+
+        Same rules as _reply_with_retry: retry while the request provably
+        never reached Telegram (connect error/timeout, pool timeout), retry
+        once on a dead pooled connection, and never retry an uncertain
+        read/write timeout. Nobody is waiting on a proactive send, and it can
+        matter (a medicine reminder), so it waits longer between tries than a
+        reply does: about 45s in all, enough to ride out a router hiccup.
+        Re-raises the last error so callers can handle parse failures.
+        retry=False makes a single attempt (the outbox flush retries itself).
+        """
+        reset_retried = False
+        attempts = len(_PROACTIVE_RETRY_DELAYS) + 1 if retry else 1
+        for attempt in range(1, attempts + 1):
+            try:
+                return await call()
+            except Exception as e:
+                if attempt < attempts and _definitely_not_delivered(e):
+                    delay = _PROACTIVE_RETRY_DELAYS[attempt - 1]
+                    logger.warning(
+                        f"Telegram {what} attempt {attempt}/{attempts} failed before "
+                        f"delivery ({e!r}), retrying in {delay}s..."
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                if attempt < attempts and not reset_retried and _connection_reset(e):
+                    # Only once: a second reset means the network itself is
+                    # bad, and each retry carries a small duplicate risk.
+                    reset_retried = True
+                    logger.warning(
+                        f"Telegram {what} attempt {attempt}/{attempts} hit a dead "
+                        f"connection ({e!r}), retrying once on a fresh one in 1s..."
+                    )
+                    await asyncio.sleep(1)
+                    continue
+                raise
 
     async def send_voice_file(self, ogg_path: Path):
         """Send a voice message directly to the chat (no incoming message to reply to).
@@ -695,7 +884,11 @@ class TelegramChannel(Channel):
         if not self.app or not self.chat_id:
             return
         try:
-            await self.app.bot.send_sticker(chat_id=self.chat_id, sticker=sticker_id)
+            await self._proactive_call("sticker", lambda: self.app.bot.send_sticker(
+                chat_id=self.chat_id, sticker=sticker_id,
+                read_timeout=30, write_timeout=30,
+                connect_timeout=15, pool_timeout=15,
+            ))
         except Exception as e:
             logger.warning(f"Failed to send sticker: {e}")
 

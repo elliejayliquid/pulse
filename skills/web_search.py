@@ -220,10 +220,12 @@ class WebSearchSkill(BaseSkill):
 
     def _fetch_url(self, url: str, max_length: int = 8000, offset: int = 0) -> str:
         try:
-            import requests
+            # httpx, not requests: requests isn't a Pulse dependency, so a clean
+            # install (the home server) had no fetch_url at all.
+            import httpx
             # Use Jina Reader API to bypass bot protection and render JS pages (like Twitter/Medium)
             jina_url = f"https://r.jina.ai/{url}"
-            resp = requests.get(jina_url, timeout=15, headers={
+            resp = httpx.get(jina_url, timeout=15, follow_redirects=True, headers={
                 'User-Agent': 'Mozilla/5.0',
                 # Strip site chrome server-side — nav menus alone can eat the whole max_length budget
                 'X-Remove-Selector': 'header, nav, footer, aside',

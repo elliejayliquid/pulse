@@ -1101,8 +1101,13 @@ class PulseEngine:
             or msg.startswith("i sent a voice")
         )
 
-    async def _dispatch(self, response: PulseResponse) -> int | None:
-        """Route a response to the appropriate channel."""
+    async def _dispatch(self, response: PulseResponse, queue_on_failure: bool = False) -> int | None:
+        """Route a response to the appropriate channel.
+
+        queue_on_failure (scheduled reminders): if Telegram can't be reached,
+        the message goes to the channel's outbox and is delivered late,
+        marked as delayed, instead of being lost.
+        """
         tg_msg_id = None
         if response.action == "silent":
             logger.info("Companion chose to stay silent.")
@@ -1113,7 +1118,7 @@ class PulseEngine:
             sent = False
             telegram = self.channels.get("telegram")
             if telegram:
-                tg_msg_id = await telegram.send(response.message)
+                tg_msg_id = await telegram.send(response.message, queue_on_failure=queue_on_failure)
                 sent = True
             toast = self.channels.get("toast")
             if toast:
@@ -1435,11 +1440,11 @@ class PulseEngine:
                     logger.info(f"Task tools used: {', '.join(tools_used)}")
                 if text:
                     response = PulseResponse.from_llm_output(text)
-                    tg_msg_id = await self._dispatch(response)
+                    tg_msg_id = await self._dispatch(response, queue_on_failure=True)
             else:
                 response = await asyncio.to_thread(self.llm.chat, messages)
                 if response:
-                    tg_msg_id = await self._dispatch(response)
+                    tg_msg_id = await self._dispatch(response, queue_on_failure=True)
             if response and response.parse_failed:
                 await self._report_parse_failure("task", tools_used)
 
@@ -1881,6 +1886,11 @@ class PulseEngine:
 
             try:
                 self._last_error = None
+                # Reminders Telegram couldn't take earlier go out first (late,
+                # marked as delayed). A no-op when the outbox is empty.
+                telegram = self.channels.get("telegram")
+                if telegram and hasattr(telegram, "flush_outbox"):
+                    await telegram.flush_outbox()
                 # Always check for due tasks (fast — just reads a file)
                 await self._check_due_tasks()
 

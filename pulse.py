@@ -166,6 +166,7 @@ def resolve_persona(config: dict, persona_name: str | None, pulse_root: Path) ->
         "conversation": str(persona_data / "conversation.json"),
         "conversation_archive": str(persona_data / "conversation_archive.jsonl"),
         "telegram_chat_id": str(persona_data / "telegram_chat_id.txt"),
+        "telegram_outbox": str(persona_data / "telegram_outbox.json"),
         "action_log": str(persona_data / "action_log.json"),
         "usage": str(persona_data / "usage.json"),
         "paintings": str(persona_data / "paintings"),
