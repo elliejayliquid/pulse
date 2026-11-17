@@ -342,7 +342,8 @@ class LLMClient:
                  api_key: str = "", usage_tracker=None,
                  reasoning: bool = False, reasoning_effort: str = "",
                  provider_type: str = "local",
-                 provider_routing: dict | None = None):
+                 provider_routing: dict | None = None,
+                 cache_ttl: str = "5m"):
         self.client = OpenAI(
             base_url=endpoint,
             api_key=api_key or "not-needed",
@@ -380,6 +381,21 @@ class LLMClient:
             # docs at openrouter.ai/docs/provider-routing.
             if provider_routing:
                 self._extra_body["provider"] = provider_routing
+
+        # Claude through OpenRouter caches only at explicit cache_control
+        # breakpoints (no automatic prefix caching like OpenAI's), so these
+        # requests keep Pulse's cache_hint markers as real breakpoints instead
+        # of stripping them. See _claude_cache_messages.
+        self._claude_cache = None
+        if provider_type == "openrouter" and model_name.startswith("anthropic/"):
+            self._claude_cache = {"type": "ephemeral"}
+            if cache_ttl == "1h":
+                self._claude_cache["ttl"] = "1h"
+            # Claude 4.5+ rejects temperature and top_p together; Pulse's
+            # top_p default (1.0) is a no-op, so it's left out unless set.
+            self._omit_default_top_p = True
+        else:
+            self._omit_default_top_p = False
 
         # top_k is a llama.cpp / OpenRouter sampler (not part of the base
         # OpenAI schema), so it rides in extra_body. Only sent when set.
@@ -460,9 +476,14 @@ class LLMClient:
         try:
             self.client.models.list()
             self._available = True
+            self._unavailable_reason = None
             return True
         except (APIConnectionError, Exception) as e:
-            logger.debug(f"LLM server not available: {e}")
+            # Warn once per distinct reason (the engine re-checks every tick).
+            reason = f"{type(e).__name__}: {e}"
+            if reason != getattr(self, "_unavailable_reason", None):
+                logger.warning(f"LLM server not available: {reason}")
+                self._unavailable_reason = reason
             self._available = False
             return False
 
@@ -512,6 +533,83 @@ class LLMClient:
         merged.extend(messages[rest_start:])
         return merged
 
+    def _prepare_messages(self, messages: list[dict], use_cache: bool = True) -> list[dict]:
+        """ContextManager messages → this endpoint's request messages."""
+        if self._claude_cache:
+            return self._claude_cache_messages(
+                messages, self._claude_cache if use_cache else None)
+        return self._merge_leading_system_messages(messages)
+
+    @staticmethod
+    def _claude_cache_messages(messages: list[dict], cache_control: dict | None) -> list[dict]:
+        """Shape messages for Claude on OpenRouter with prompt-cache breakpoints.
+
+        Mirrors AnthropicClient's caching (llm_anthropic._convert_messages and
+        _build_system_blocks) in OpenAI-format content blocks, which OpenRouter
+        passes through to Claude:
+        - Leading system messages become ONE system message of text blocks, with
+          cache_control on the first and the last block (persona alone stays
+          cached even when the stable context below it changes).
+        - Later system messages (the volatile "--- Current Context ---" block
+          after the history) are sent as user turns so they keep their place.
+          Left as system, they'd be hoisted into Claude's system prompt, which
+          sits before the history and would bust the cache on every call.
+        - "cache_hint" messages get a breakpoint on their last block.
+        - Consecutive user turns are merged, keeping each part's block.
+        At most 3 breakpoints are set (Claude allows 4). cache_control=None
+        shapes the messages the same way with no breakpoints (one-shot calls).
+        """
+        def as_blocks(content) -> list[dict]:
+            if isinstance(content, list):
+                return [dict(part) for part in content if isinstance(part, dict)]
+            return [{"type": "text", "text": content or ""}]
+
+        system_texts: list[str] = []
+        out: list[dict] = []
+        for msg in messages:
+            role = msg.get("role")
+            content = msg.get("content")
+            hinted = bool(cache_control and msg.get("cache_hint") and content)
+            msg = {k: v for k, v in msg.items() if k != "cache_hint"}
+
+            if role == "system" and not out:
+                if isinstance(content, list):
+                    system_texts.extend(
+                        p.get("text", "") for p in content
+                        if isinstance(p, dict) and p.get("type") == "text"
+                    )
+                elif content:
+                    system_texts.append(content)
+                continue
+            if role == "system":
+                msg["role"] = role = "user"
+
+            if hinted:
+                blocks = as_blocks(content)
+                blocks[-1] = {**blocks[-1], "cache_control": cache_control}
+                msg["content"] = content = blocks
+
+            prev = out[-1] if out else None
+            if (prev is not None and role == "user" and prev.get("role") == "user"
+                    and content and prev.get("content")):
+                if isinstance(content, str) and isinstance(prev["content"], str):
+                    merged = prev["content"] + "\n\n" + content
+                else:
+                    merged = as_blocks(prev["content"]) + as_blocks(content)
+                out[-1] = {**prev, "content": merged}
+            else:
+                out.append(msg)
+
+        system_blocks = [{"type": "text", "text": t} for t in system_texts if t]
+        if system_blocks and not cache_control:
+            return [{"role": "system", "content": "\n\n".join(system_texts)}] + out
+        if system_blocks:
+            system_blocks[0] = {**system_blocks[0], "cache_control": cache_control}
+            if len(system_blocks) > 1:
+                system_blocks[-1] = {**system_blocks[-1], "cache_control": cache_control}
+            return [{"role": "system", "content": system_blocks}] + out
+        return out
+
     def _create_completion(self, **kwargs):
         """chat.completions.create with our extra_body, tolerating models that
         can't turn reasoning off.
@@ -521,6 +619,8 @@ class LLMClient:
         then on this client sends no reasoning setting, so the model reasons at
         its default, the closest to "off" it allows.
         """
+        if self._omit_default_top_p and kwargs.get("top_p") == 1.0:
+            kwargs.pop("top_p")
         if self._extra_body:
             kwargs["extra_body"] = self._extra_body
         try:
@@ -547,6 +647,18 @@ class LLMClient:
         return "reasoning" in detail
 
     def chat(self, messages: list[dict]) -> Optional[PulseResponse]:
+        """Send messages to the LLM and get a parsed response (cacheable)."""
+        return self._chat(messages, use_cache=True)
+
+    def chat_uncached(self, messages: list[dict]) -> Optional[PulseResponse]:
+        """One-shot utility call (summaries, recaps): no prompt-cache writes.
+
+        Only differs from chat() for Claude on OpenRouter, where a cache write
+        costs more than plain input and a one-shot prompt is never read back.
+        """
+        return self._chat(messages, use_cache=False)
+
+    def _chat(self, messages: list[dict], use_cache: bool) -> Optional[PulseResponse]:
         """Send messages to the LLM and get a parsed response.
 
         Used for heartbeat ticks and scheduled tasks (expects JSON format).
@@ -565,7 +677,7 @@ class LLMClient:
             # Build kwargs — only include penalties if non-zero (Google API rejects them)
             kwargs = dict(
                 model=self.model_name,
-                messages=self._merge_leading_system_messages(messages),
+                messages=self._prepare_messages(messages, use_cache),
                 temperature=self.temperature,
                 top_p=self.top_p,
                 max_tokens=self.max_tokens,
@@ -621,7 +733,7 @@ class LLMClient:
             Tuple of (final response text, list of tool names used)
         """
         # Merge leading system messages for better prefix caching, then copy
-        msgs = list(self._merge_leading_system_messages(messages))
+        msgs = list(self._prepare_messages(messages))
         tools_used = []
         # Reset captured reasoning at the start of each call so a previous
         # call's chain of thought never leaks forward.

@@ -134,6 +134,7 @@ class PulseEngine:
                     reasoning_effort=model_config.get("reasoning_effort", ""),
                     provider_type=provider_type,
                     provider_routing=provider_config.get("routing"),
+                    cache_ttl=provider_config.get("cache_ttl", "5m"),
                 )
         self.llm = make_client(model_name)
         self.llm._provider_name = provider_type

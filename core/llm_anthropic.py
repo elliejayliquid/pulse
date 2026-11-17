@@ -632,9 +632,16 @@ class AnthropicClient:
                 messages=[{"role": "user", "content": "hi"}],
             )
             self._available = True
+            self._unavailable_reason = None
             return True
         except (APIConnectionError, APIStatusError, Exception) as e:
-            logger.debug(f"Anthropic API not available: {e}")
+            # Warn once per distinct reason: the engine re-checks every tick,
+            # and a vague "not available" hid a Bedrock legacy-model lockout
+            # (2026-11) for weeks.
+            reason = f"{type(e).__name__}: {e}"
+            if reason != getattr(self, "_unavailable_reason", None):
+                logger.warning(f"{self._provider_type} API not available: {reason}")
+                self._unavailable_reason = reason
             self._available = False
             return False
 
