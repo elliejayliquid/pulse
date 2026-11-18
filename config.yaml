@@ -157,10 +157,15 @@ heartbeat:
 #    auto-derived 25% slice grows with it
 #  - you notice a "narrative cliff" right after a summary → increase
 #    `recent_tail_exchanges` to keep more raw history alongside the recap
+#  - the companion retells the day (or your message) back to you in chats →
+#    lower `heartbeat_continuity_conversation`; the recap of recent heartbeats
+#    sits right before your message, and some models echo what they see there
 #
 # context_budget:
 #   conversation: 16000           # pin conversation budget (tokens)
 #   recent_tail_exchanges: 2      # exchanges (user+assistant pairs) kept after summarization
+#   heartbeat_continuity: 1600    # recent-heartbeat recap, in tokens (heartbeats + chats)
+#   heartbeat_continuity_conversation: 500   # same recap in chat replies only
 
 # --- Passive recall of memories ---
 # NOTE: this is the ONLY `context:` section — YAML silently drops duplicate

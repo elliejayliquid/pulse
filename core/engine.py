@@ -19,6 +19,7 @@ from pathlib import Path
 
 from core.failures import failure_log_path, record_failure
 from core.llm import LLMClient, PulseResponse
+from core.llm_errors import classify_llm_error, describe_llm_error
 try:
     from core.llm_anthropic import AnthropicClient
 except ImportError:
@@ -280,6 +281,34 @@ class PulseEngine:
         )
         self._action_log_max = 20  # keep last 20 actions
         self._last_parse_notice = 0.0  # rate-limits the HB-PARSE / TASK-PARSE notice
+        self._llm_error_notice_at: dict[str, float] = {}  # kind → last notice (rate limit)
+
+    def _llm_error_kind(self) -> str | None:
+        """What the last failed LLM call needs from the human, if anything."""
+        return classify_llm_error(getattr(self.llm, "last_error", ""))
+
+    async def _report_llm_failure(self, where: str) -> str | None:
+        """Tell the human plainly when a call failed for a reason only they can fix.
+
+        Out of credits, a rejected key, or no access to the model: the engine
+        would otherwise just go quiet ("→ silent (no response)"), heartbeat
+        after heartbeat. Sends one notice per kind per hour. where is
+        "heartbeat" or "task". Returns the kind, or None for transient errors.
+        """
+        kind = self._llm_error_kind()
+        if not kind:
+            return None
+        name = self.context.ai_name
+        error = getattr(self.llm, "last_error", "") or ""
+        record_failure(failure_log_path(self.config), self.config.get("_persona_name", name),
+                       f"<{where}: llm {kind}>", error[:300])
+        now = time.time()
+        if now - self._llm_error_notice_at.get(kind, 0.0) >= 3600:
+            self._llm_error_notice_at[kind] = now
+            ptype = self.config.get("provider", {}).get("type")
+            await self._dispatch(PulseResponse(
+                action="notify", message=describe_llm_error(kind, ptype, name)))
+        return kind
 
     async def _report_parse_failure(self, kind: str, tools_used: list[str] | None = None) -> None:
         """Make an unreadable heartbeat / scheduled-task reply visible.
@@ -1046,9 +1075,10 @@ class PulseEngine:
             elif action == "schedule":
                 note = f"I used {friendly_tools}, then scheduled a follow-up."
             elif response is None:
+                # response is None only when the model call itself failed
                 note = (
-                    f"I used {friendly_tools} during this heartbeat, but the turn "
-                    "ended before I wrote a fuller continuity note."
+                    f"I used {friendly_tools} during this heartbeat, but an error "
+                    "on the model provider's side cut it short before I could finish."
                 )
             else:
                 note = f"I used {friendly_tools}, then chose to stay quiet."
@@ -1448,6 +1478,8 @@ class PulseEngine:
                     tg_msg_id = await self._dispatch(response, queue_on_failure=True)
             if response and response.parse_failed:
                 await self._report_parse_failure("task", tools_used)
+            elif response is None:
+                await self._report_llm_failure("task")
 
             # Capture voice text BEFORE flushing (flush clears the queue)
             voice_text = self._capture_pending_skill_text()
@@ -1487,7 +1519,10 @@ class PulseEngine:
             action = response.action or "silent"
             parts.append(f"→ {action}")
         else:
-            parts.append("→ silent (no response)")
+            kind = self._llm_error_kind()
+            reason = {"credits": "out of credits", "auth": "API key rejected",
+                      "model_access": "no access to the model"}.get(kind, "no response")
+            parts.append(f"→ silent ({reason})")
 
         await telegram.send("\n".join(parts))
 
@@ -1579,6 +1614,7 @@ class PulseEngine:
                         None, tools_used, int(elapsed)
                     )
                 self._log_action("silent", tools_used)
+                await self._report_llm_failure("heartbeat")
 
             # Flush pending skill output — send voices, clear web search leftovers
             await self._flush_pending_skill_output()
@@ -1607,10 +1643,12 @@ class PulseEngine:
                 db_ids = self._save_heartbeat_to_history(None, response)
                 if tg_msg_id and db_ids:
                     self.db.update_message_channel_id(db_ids[-1], tg_msg_id)
-            elif self._heartbeat_debug:
-                await self._send_heartbeat_debug(
-                    None, tools_used, int(elapsed)
-                )
+            else:
+                if self._heartbeat_debug:
+                    await self._send_heartbeat_debug(
+                        None, tools_used, int(elapsed)
+                    )
+                await self._report_llm_failure("heartbeat")
 
         # Keep autonomous time and direct conversation in one lived history.
         # Record only after an actual model turn (a response or tool use); quiet

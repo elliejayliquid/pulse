@@ -466,13 +466,18 @@ class ContextManager:
 
         return "\n".join(lines)
 
-    def _load_heartbeat_continuity(self) -> str:
+    def _load_heartbeat_continuity(self, mode: str = "heartbeat") -> str:
         """Load recent lived heartbeat episodes for both prompt modes.
 
         Episodes are model-authored summaries for the resident's future self,
         not raw provider reasoning. Keep the newest episodes when the compact
         prompt budget fills; the database retains the complete append-only
         history independently of this prompt window.
+
+        mode="conversation" reads context_budget.heartbeat_continuity_conversation
+        first (falling back to heartbeat_continuity). In chat this block sits
+        right before the human's new message, and a long recap there can make
+        a model narrate the day back instead of answering.
         """
         if not self._db or not hasattr(self._db, "get_heartbeat_episodes"):
             return ""
@@ -484,9 +489,10 @@ class ContextManager:
         if not rows:
             return ""
 
-        configured = self.config.get("context_budget", {}).get(
-            "heartbeat_continuity", 1600
-        )
+        budget_cfg = self.config.get("context_budget", {}) or {}
+        configured = budget_cfg.get("heartbeat_continuity", 1600)
+        if mode == "conversation":
+            configured = budget_cfg.get("heartbeat_continuity_conversation", configured)
         try:
             max_chars = max(1024, int(configured) * self.CHARS_PER_TOKEN)
         except (TypeError, ValueError):
@@ -1729,7 +1735,7 @@ You decide when to lift the timeout — not the human."""
 
         # The same recent heartbeat episodes are visible during ordinary chat,
         # so autonomous time and direct conversation belong to one lived self.
-        heartbeat_continuity_block = self._load_heartbeat_continuity()
+        heartbeat_continuity_block = self._load_heartbeat_continuity("conversation")
 
         # Timeout Context
         timeout_block = ""

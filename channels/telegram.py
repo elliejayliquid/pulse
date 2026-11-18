@@ -771,6 +771,18 @@ class TelegramChannel(Channel):
                     logger.error(f"Photo download failed after {retries} attempts: {e}")
                     raise
 
+    def _llm_failure_text(self, fallback: str) -> str:
+        """Reply text for a failed LLM call: a plain fix-it note for credits/key/
+        model-access problems, otherwise the fallback with the raw error."""
+        from core.llm_errors import classify_llm_error, describe_llm_error
+        engine = self._engine
+        error = getattr(engine.llm, "last_error", "") if engine else ""
+        kind = classify_llm_error(error)
+        if kind:
+            ptype = engine.config.get("provider", {}).get("type")
+            return describe_llm_error(kind, ptype, engine.context.ai_name)
+        return f"({fallback}: {error})" if error else f"({fallback})"
+
     async def _send_reasoning(self, message, reasoning: str):
         """Send the model's chain of thought as an expandable blockquote.
 
@@ -1395,11 +1407,8 @@ class TelegramChannel(Channel):
                     self._engine.db.update_message_channel_id(msg_db_ids[-1], sent.message_id)
             elif not voice_sent:
                 # Surface the specific error from the LLM client
-                error = getattr(self._engine.llm, "last_error", "") if self._engine else ""
-                reason = f": {error}" if error else ""
                 await self._reply_with_retry(
-                    update.message,
-                    f"(Retry failed — no response from LLM{reason})"
+                    update.message, self._llm_failure_text("Retry failed — no response from LLM")
                 )
         except Exception as e:
             logger.error(f"Retry handler crashed: {e}", exc_info=True)
@@ -1554,11 +1563,8 @@ class TelegramChannel(Channel):
                 if sent and msg_db_ids:
                     self._engine.db.update_message_channel_id(msg_db_ids[-1], sent.message_id)
             elif not voice_sent:
-                error = getattr(self._engine.llm, "last_error", "") if self._engine else ""
-                reason = f": {error}" if error else ""
                 await self._reply_with_retry(
-                    reply_update.message,
-                    f"(I'm having trouble thinking right now{reason})"
+                    reply_update.message, self._llm_failure_text("I'm having trouble thinking right now")
                 )
         except Exception as e:
             logger.error(f"Accumulated message processing crashed: {e}", exc_info=True)
