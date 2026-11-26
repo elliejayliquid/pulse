@@ -1037,8 +1037,8 @@ You decide when to lift the timeout — not the human."""
 
         return "\n".join(lines)
 
-    def _get_last_user_message_time(self) -> Optional[datetime]:
-        """Get timestamp of the most recent user message in the active session."""
+    def _get_last_user_message_time(self, role: str = "user") -> Optional[datetime]:
+        """Get timestamp of the most recent message by ``role`` in the active session."""
         if not self._db:
             return None
         session_id = self._ensure_active_session()
@@ -1047,9 +1047,9 @@ You decide when to lift the timeout — not the human."""
         try:
             row = self._db.conn.execute(
                 "SELECT timestamp FROM messages "
-                "WHERE session_id = ? AND role = 'user' AND is_summary = 0 "
-                "ORDER BY timestamp DESC LIMIT 1",
-                (session_id,)
+                "WHERE session_id = ? AND role = ? AND is_summary = 0 "
+                "ORDER BY timestamp DESC, id DESC LIMIT 1",
+                (session_id, role)
             ).fetchone()
             if row and row[0]:
                 return datetime.fromisoformat(row[0])
@@ -1508,6 +1508,31 @@ You decide when to lift the timeout — not the human."""
                 if isinstance(text, list):  # multimodal messages
                     text = " ".join(p.get("text", "") for p in text if p.get("type") == "text")
                 convo_lines.append(f"- {role}: {text}")
+
+            # The transcript above is quoted text, not real assistant turns, so
+            # "You:" alone is a weak reminder. When the resident spoke last, say
+            # outright that the exchange is already answered — otherwise a warm
+            # user message right above "Your Turn" reads as still waiting, and
+            # the model re-sends its own reply (Sunshine, 2026-11-26).
+            if tail[-1].get("role") == "assistant":
+                ago_note = ""
+                last_own_ts = self._get_last_user_message_time(role="assistant")
+                if last_own_ts:
+                    mins = int(
+                        (now - last_own_ts.replace(tzinfo=timezone.utc)).total_seconds() // 60
+                    )
+                    if mins >= 60:
+                        h, m = divmod(mins, 60)
+                        ago_note = f" {h}h {m}m ago" if m else f" {h}h ago"
+                    elif mins >= 1:
+                        ago_note = f" {mins} min ago"
+                convo_lines.append(
+                    f"\n⏸ You spoke last. Your final message above already reached "
+                    f"{self.user_name}{ago_note}, and {self.user_name} hasn't written "
+                    "since. Nothing above is waiting for your reply. Don't send that "
+                    "message (or a reworded copy) again; anything you share now is a "
+                    "new moment of your own."
+                )
             convo_block = "\n".join(convo_lines)
 
         # Custom skill context injection (e.g. external memory vaults)

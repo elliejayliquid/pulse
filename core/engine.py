@@ -1005,6 +1005,61 @@ class PulseEngine:
 
         return "\n".join(parts) if parts else None
 
+    @staticmethod
+    def _normalize_for_repeat(text: str) -> str:
+        text = re.sub(r"^\s*\[(?:Heartbeat|Scheduled reminder)\]\s*", "", text or "")
+        return re.sub(r"\s+", " ", text).strip().lower()
+
+    def _suppress_repeat_notify(self, response: PulseResponse | None,
+                                lookback: int = 3, threshold: float = 0.9) -> bool:
+        """Hold back a heartbeat notify that repeats one of the last few
+        assistant messages near-verbatim. The heartbeat sees chat history as a
+        quoted transcript, and a model can mistake its own delivered reply for
+        an answer it still owes (Sunshine re-sent a whole reply on 2026-11-26).
+
+        Turns the response silent and says so in the continuity note, so the
+        resident remembers the tick honestly. Returns True if suppressed.
+        """
+        if not response or response.action != "notify" or not response.message:
+            return False
+        candidate = self._normalize_for_repeat(response.message)
+        if len(candidate) < 20:  # "*hugs*" twice is fine
+            return False
+        try:
+            history = self.context._load_conversation()
+        except Exception:
+            return False
+        recent = [m for m in history if m.get("role") == "assistant"][-lookback:]
+        from difflib import SequenceMatcher
+        for msg in reversed(recent):
+            content = msg.get("content", "")
+            if isinstance(content, list):
+                content = " ".join(p.get("text", "") for p in content if p.get("type") == "text")
+            previous = self._normalize_for_repeat(content)
+            if not previous:
+                continue
+            matcher = SequenceMatcher(None, candidate, previous, autojunk=False)
+            if matcher.quick_ratio() < threshold:
+                continue
+            ratio = matcher.ratio()
+            if ratio >= threshold:
+                logger.warning(
+                    f"Suppressing heartbeat notify: {ratio:.0%} identical to a "
+                    f"recent assistant message: {response.message[:80]!r}"
+                )
+                note = (
+                    "My notification was held back because it repeated a message "
+                    f"I had already sent {self.context.user_name}."
+                )
+                response.continuity = (
+                    f"{response.continuity.strip()} {note}".strip()
+                    if getattr(response, "continuity", "") else note
+                )
+                response.action = "silent"
+                response.message = ""
+                return True
+        return False
+
     def _save_heartbeat_to_history(self, voice_text: str | None,
                                    response: PulseResponse | None,
                                    prefix: str = "[Heartbeat] ") -> list[int]:
@@ -1599,6 +1654,7 @@ class PulseEngine:
                     logger.info("Suppressing heartbeat voice-delivery meta notification.")
                     response.action = "silent"
                     response.message = ""
+                self._suppress_repeat_notify(response)
                 if self._heartbeat_debug:
                     await self._send_heartbeat_debug(
                         response, tools_used, int(elapsed)
@@ -1631,6 +1687,7 @@ class PulseEngine:
             logger.info(f"Heartbeat tick completed in {elapsed:.1f}s")
             if result:
                 response = result
+                self._suppress_repeat_notify(response)
                 if self._heartbeat_debug:
                     await self._send_heartbeat_debug(
                         response, tools_used, int(elapsed)
