@@ -677,6 +677,56 @@ You decide when to lift the timeout — not the human."""
 
     def _load_memories(self, query: str = None) -> str:
         """Load recent and important memories from DB (or JSON fallback)."""
+        core_lines, recall_lines = self._memory_sections(query)
+        lines = core_lines + recall_lines
+        return "\n".join(lines) if len(lines) > 1 else ""
+
+    def _load_memory_parts(self, query: str = None,
+                           history: list[dict] = None) -> tuple[str, str]:
+        """Memories split by how often they change: (core, recall).
+
+        core = last session summary, recaps and key facts. They change only
+        when a summary, recap or fact is written, so they belong ABOVE the
+        conversation history, where they cache with the system prefix.
+        recall = this message's passive-recall hits, which change every turn.
+
+        Conversation prompts used to put the whole block (last session
+        summary included) right before the user's new message. That made a
+        recap of the user's day the closest thing to "answer now", and
+        Sonnet 4.5 recited it back to her.
+
+        history: the messages the prompt will show. When the latest session
+        summary is already among them (the "[Context] Previous conversation
+        summary" message), "Last session" is left out instead of shown twice.
+        """
+        core_lines, recall_lines = self._memory_sections(query, history)
+        core = "\n".join(core_lines) if len(core_lines) > 1 else ""
+        recall = "\n".join(recall_lines).strip()
+        return core, recall
+
+    @staticmethod
+    def _summary_in_history(session_log: Optional[dict],
+                            history: Optional[list[dict]]) -> bool:
+        """True when this session summary's text already appears in history."""
+        if not session_log or not history:
+            return False
+        probe = " ".join(str(session_log.get("text", "")).split())[:200]
+        if len(probe) < 40:
+            return False
+        for msg in history:
+            content = msg.get("content")
+            if isinstance(content, str) and probe in " ".join(content.split()):
+                return True
+        return False
+
+    def _memory_sections(self, query: str = None,
+                         history: list[dict] = None) -> tuple[list[str], list[str]]:
+        """Build memory lines as (core_lines, recall_lines).
+
+        core_lines starts with the "## Recent Memories" header; it has no
+        content when it is only that header. recall_lines is empty unless
+        passive recall found hits.
+        """
         db = self._shared_db or self._db
         
         # Check recall configuration
@@ -695,7 +745,7 @@ You decide when to lift the timeout — not the human."""
             if db:
                 memories = db.get_all_memories()
                 if not memories:
-                    return ""
+                    return [], []
 
                 latest_session_log = self._latest_session_log(memories)
                 facts = [m for m in memories if m.get("type") == "fact"]
@@ -709,7 +759,7 @@ You decide when to lift the timeout — not the human."""
                 ]
 
                 lines = ["## Recent Memories"]
-                if latest_session_log:
+                if latest_session_log and not self._summary_in_history(latest_session_log, history):
                     latest = latest_session_log
                     lines.append(f"\nLast session ({latest.get('date', 'unknown')[:10]}):")
                     lines.append(latest.get("text", ""))
@@ -727,12 +777,12 @@ You decide when to lift the timeout — not the human."""
                         tag_str = f" [{', '.join(tags)}]" if tags else ""
                         lines.append(f"- {self._memory_date_prefix(fact)} {fact.get('text', '')}{tag_str}")
 
-                return "\n".join(lines) if len(lines) > 1 else ""
+                return lines, []
 
             # JSON fallback
             memory_dir = self.paths.get("memories", "")
             if not memory_dir or not Path(memory_dir).exists():
-                return ""
+                return [], []
 
             memories = []
             for filepath in glob.glob(str(Path(memory_dir) / "memory_*.json")):
@@ -744,7 +794,7 @@ You decide when to lift the timeout — not the human."""
                     continue
 
             if not memories:
-                return ""
+                return [], []
 
             latest_session_log = self._latest_session_log(memories)
             facts = [m for m in memories if m.get("type") == "fact"]
@@ -758,7 +808,7 @@ You decide when to lift the timeout — not the human."""
             ]
 
             lines = ["## Recent Memories"]
-            if latest_session_log:
+            if latest_session_log and not self._summary_in_history(latest_session_log, history):
                 latest = latest_session_log
                 lines.append(f"\nLast session ({latest.get('date', 'unknown')[:10]}):")
                 lines.append(latest.get("text", ""))
@@ -776,13 +826,13 @@ You decide when to lift the timeout — not the human."""
                     tag_str = f" [{', '.join(tags)}]" if tags else ""
                     lines.append(f"- {self._memory_date_prefix(fact)} {fact.get('text', '')}{tag_str}")
 
-            return "\n".join(lines) if len(lines) > 1 else ""
+            return lines, []
 
         # Chunk the query
         chunks = chunk_text(query)
         if not chunks:
             # Fall back to default behavior if query is filtered out / empty
-            return self._load_memories(None)
+            return self._memory_sections(None, history)
 
         # Encode chunks in batch
         query_vecs = [np.array(v) for v in model.encode(chunks)]
@@ -790,7 +840,7 @@ You decide when to lift the timeout — not the human."""
         # Get all memories from DB
         memories = db.get_all_memories()
         if not memories:
-            return ""
+            return [], []
 
         # Load all chunk embeddings
         try:
@@ -908,7 +958,7 @@ You decide when to lift the timeout — not the human."""
         # Format output
         lines = ["## Recent Memories"]
 
-        if latest_session_log:
+        if latest_session_log and not self._summary_in_history(latest_session_log, history):
             lines.append(f"\nLast session ({latest_session_log.get('date', 'unknown')[:10]}):")
             lines.append(latest_session_log.get("text", ""))
 
@@ -921,8 +971,9 @@ You decide when to lift the timeout — not the human."""
                 tag_str = f" [{', '.join(tags)}]" if tags else ""
                 lines.append(f"- {self._memory_date_prefix(fact)} {fact.get('text', '')}{tag_str}")
 
+        recall_lines = []
         if pool_hits:
-            lines.append("\nPossibly relevant to this moment (retrieved by similarity — treat as hints, verify before asserting):")
+            recall_lines.append("\nPossibly relevant to this moment (retrieved by similarity — treat as hints, verify before asserting):")
             for mem in pool_hits:
                 m_type = mem.get("type")
                 tags = mem.get("tags", [])
@@ -940,13 +991,13 @@ You decide when to lift the timeout — not the human."""
                         f" — call expand_memory({mem_id}) for the full summary"
                         if truncated and mem_id is not None else ""
                     )
-                    lines.append(f"- {self._memory_date_prefix(mem)} (from an old session summary) {text}{tag_str}{expand}")
+                    recall_lines.append(f"- {self._memory_date_prefix(mem)} (from an old session summary) {text}{tag_str}{expand}")
                 else:
                     is_historical = (mem.get("status") == "historical") or self._memory_is_expired(mem)
                     caveat = " (historical — may no longer be current)" if is_historical else ""
-                    lines.append(f"- {self._memory_date_prefix(mem)} {mem.get('text', '')}{caveat}{tag_str}")
+                    recall_lines.append(f"- {self._memory_date_prefix(mem)} {mem.get('text', '')}{caveat}{tag_str}")
 
-        return "\n".join(lines) if len(lines) > 1 else ""
+        return lines, recall_lines
 
     def _load_schedules(self) -> str:
         """Load pending schedules and reminders from DB (or JSON fallback)."""
@@ -1715,10 +1766,31 @@ You decide when to lift the timeout — not the human."""
         # Time awareness
         time_block = f"Current time: {local_now.strftime('%A, %B %d, %Y at %I:%M %p')}"
 
-        # Memories (compact for conversation)
+        # Conversation history within budget (system messages filtered out —
+        # many models only support one system message and choke on extras in
+        # the middle). Trimmed first so memories can tell what it shows.
+        trimmed = []
+        if history:
+            history = [m for m in history if m.get("role") in ("user", "assistant")]
+            budget_chars = self.budget.get("conversation", 4000) * self.CHARS_PER_TOKEN
+            total_chars = 0
+            for msg in reversed(history):
+                msg_chars = len(msg.get("content", "")) if isinstance(msg.get("content"), str) else 100
+                if total_chars + msg_chars > budget_chars:
+                    break
+                trimmed.insert(0, msg)
+                total_chars += msg_chars
+
+        # Memories, split by volatility: the core (last session summary,
+        # recaps, key facts) goes above the history; only this message's
+        # recall hits sit next to it. "Last session" is skipped when its
+        # summary is already in the history shown.
+        memories_core, memories_recall = self._load_memory_parts(user_message, trimmed)
         memories_block = self._truncate_to_budget(
-            self._load_memories(user_message),
-            self.budget.get("memories", 2000)
+            memories_core, self.budget.get("memories", 2000)
+        )
+        recall_block = self._truncate_to_budget(
+            memories_recall, self.budget.get("memories", 2000)
         )
 
         # Journal (pinned identity entries — so the companion knows itself in conversation)
@@ -1760,14 +1832,19 @@ You decide when to lift the timeout — not the human."""
 
         # Split context by VOLATILITY, not just by kind. Prompt caching is a
         # strict prefix match: anything that changes per call invalidates every
-        # token after it. So stable context (journal, injected skill state —
-        # changes a few times a day at most) stays in the system prefix where it
-        # caches with the persona, while volatile context (timestamp, passive
-        # recall hits — changes EVERY message) moves below the conversation
-        # history, next to the current message. Attention-wise that placement is
-        # also better: "possibly relevant right now" hints sit closest to the
-        # message they relate to.
+        # token after it. So stable context (memory core, journal — changes a
+        # few times a day at most) stays in the system prefix where it caches
+        # with the persona, while volatile context (timestamp, passive recall
+        # hits — changes EVERY message) moves below the conversation history,
+        # next to the current message.
+        #
+        # Keep that volatile block short and free of recaps. Whatever sits
+        # right before the user's message gets answered: with the last session
+        # summary there (Jul–Nov 2026), Sonnet 4.5 retold the user's day back
+        # to her in every reply.
         stable_parts = []
+        if memories_block:
+            stable_parts.append(memories_block)
         if journal_block:
             stable_parts.append(journal_block)
 
@@ -1780,8 +1857,8 @@ You decide when to lift the timeout — not the human."""
             volatile_parts.append(timeout_block)
         if injected_block:
             volatile_parts.append(injected_block)
-        if memories_block:
-            volatile_parts.append(memories_block)
+        if recall_block:
+            volatile_parts.append(recall_block)
         if heartbeat_continuity_block:
             volatile_parts.append(heartbeat_continuity_block)
 
@@ -1790,20 +1867,8 @@ You decide when to lift the timeout — not the human."""
             messages.append({"role": "system",
                              "content": "--- Context ---\n" + "\n\n".join(stable_parts)})
 
-        # Add conversation history (filter out system messages — many models
-        # only support one system message and choke on extras in the middle)
-        trimmed = []
-        if history:
-            history = [m for m in history if m.get("role") in ("user", "assistant")]
-            # Only include recent history within budget
-            budget_chars = self.budget.get("conversation", 4000) * self.CHARS_PER_TOKEN
-            total_chars = 0
-            for msg in reversed(history):
-                msg_chars = len(msg.get("content", "")) if isinstance(msg.get("content"), str) else 100
-                if total_chars + msg_chars > budget_chars:
-                    break
-                trimmed.insert(0, msg)
-                total_chars += msg_chars
+        # Add conversation history (trimmed to budget above)
+        if trimmed:
             messages.extend(trimmed)
             # Cache breakpoint at the end of history: the next message reuses
             # the whole prefix (system + stable context + history) at cache-read
@@ -1814,8 +1879,14 @@ You decide when to lift the timeout — not the human."""
         # Volatile context + separator so the model clearly sees where history
         # ends and the current message begins — prevents attention drift.
         # This block sits AFTER the cache breakpoint, so its churn is free.
+        # The boundary line sits closest to the reply, so it carries the one
+        # instruction that has to win over the recaps above it. Persona voice
+        # notes say the same thing, but from the top of the prompt they lost.
         messages.append({"role": "system", "content": (
             "--- Current Context ---\n" + "\n\n".join(volatile_parts)
+            + f"\n\nThe context above is background for you. {self.user_name} already "
+            "knows what happened, so don't retell it: answer the new message "
+            "itself and build from there."
             + f"\n\n{self.user_name}'s new message:"
         )})
 
@@ -1839,12 +1910,13 @@ You decide when to lift the timeout — not the human."""
         self._log_context_breakdown("conversation", messages, [
             ("stable_system", conv_system),
             ("tool_menu", skill_menu),
+            ("memory_core", memories_block),
             ("journal", journal_block),
             ("conversation_tail", trimmed),
             ("time", time_block),
             ("timeout", timeout_block),
             ("injected_skills", injected_block),
-            ("relevant_memories", memories_block),
+            ("recall_hits", recall_block),
             ("heartbeat_continuity", heartbeat_continuity_block),
             ("current_marker", f"{self.user_name}'s new message:"),
             ("current_message", current_message_measure),
