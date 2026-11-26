@@ -34,6 +34,13 @@ from core.archive_enrichment import (
     recover_interrupted_enrichment_jobs,
     resume_enrichment_job,
 )
+from core.archive_overview import (
+    apply_tier2_draft,
+    archive_enrichment_estimate,
+    archive_enrichment_overview,
+    control_tier2,
+    load_persona_config,
+)
 from core.legacy_archive import (
     archive_batch_summary,
     archive_batch_status,
@@ -811,6 +818,131 @@ class PulseAPI:
             return {"ok": True, "job": job}
         except (ValueError, OSError, sqlite3.Error) as e:
             return {"ok": False, "error": str(e)}
+
+    # --- Archive notes (Tier 2) for the Enrichment window -------------------
+    # designs/conversation_import_continuity.md, "Backend/API contract for the
+    # GUI slice". Local personas read/act on their own DB. Box personas go
+    # through `pulse-ctl enrichment` (live); when the box is unreachable, the
+    # overview and estimate fall back to the PC backup copy, read-only, and
+    # say so ("remote-last-known"). Nothing here returns archive text, notes,
+    # prompts or key values.
+
+    def _enrichment_persona(self, persona: str) -> dict:
+        if not persona or persona == "__base__":
+            return {"ok": False, "error": "Choose a persona first."}
+        if not (self.personas_dir / persona).is_dir():
+            return {"ok": False, "error": f"Persona not found: {persona}"}
+        return {"ok": True}
+
+    def _local_enrichment_context(self, persona: str) -> tuple[dict, dict, Path]:
+        config, env, _ = load_persona_config(self.root, persona)
+        return config, env, self._persona_database_path(persona)
+
+    def get_archive_enrichment_overview(self, persona: str) -> dict:
+        """Coverage (keyword, semantic passages, archive notes) and Tier 2 status."""
+        validation = self._enrichment_persona(persona)
+        if not validation["ok"]:
+            return validation
+        try:
+            remote_error = ""
+            if self.remote.is_remote(persona):
+                result = self.remote.enrichment(persona, "overview")
+                if result.get("ok"):
+                    overview = result["overview"]
+                else:
+                    remote_error = result.get("error") or "The box did not answer."
+                    config, env, db_path = self._local_enrichment_context(persona)
+                    overview = archive_enrichment_overview(
+                        db_path, config, env=env, source="remote-last-known")
+                overview["remote"] = True
+                overview["remote_error"] = remote_error
+                overview["unsynced"] = self.remote.unsynced(persona).get("files", [])
+            else:
+                config, env, db_path = self._local_enrichment_context(persona)
+                overview = archive_enrichment_overview(db_path, config, env=env)
+                overview["remote"] = False
+                overview["remote_error"] = ""
+                overview["unsynced"] = []
+            overview["running"] = self._persona_is_running(persona)
+            return {"ok": True, "overview": overview}
+        except (ValueError, OSError, sqlite3.Error) as e:
+            return {"ok": False, "error": str(e)}
+
+    def preview_archive_enrichment(self, persona: str, draft: dict | None = None,
+                                   pilot_conversations: int | None = None) -> dict:
+        """Read-only estimate for draft settings: no config write, no job, no model call."""
+        validation = self._enrichment_persona(persona)
+        if not validation["ok"]:
+            return validation
+        if draft is not None and not isinstance(draft, dict):
+            return {"ok": False, "error": "Settings must be an object."}
+        try:
+            pilot = None if pilot_conversations is None else max(1, int(pilot_conversations))
+            if self.remote.is_remote(persona):
+                args = ["estimate", json.dumps(draft or {})]
+                if pilot is not None:
+                    args.append(str(pilot))
+                result = self.remote.enrichment(persona, *args, timeout=90)
+                if result.get("ok"):
+                    return {"ok": True, "source": "remote-live", "preview": result["estimate"]}
+                config, env, db_path = self._local_enrichment_context(persona)
+                preview = archive_enrichment_estimate(
+                    db_path, apply_tier2_draft(config, draft), env=env, pilot_conversations=pilot)
+                return {"ok": True, "source": "remote-last-known", "preview": preview,
+                        "remote_error": result.get("error") or "The box did not answer."}
+            config, env, db_path = self._local_enrichment_context(persona)
+            preview = archive_enrichment_estimate(
+                db_path, apply_tier2_draft(config, draft), env=env, pilot_conversations=pilot)
+            return {"ok": True, "source": "local-db", "preview": preview}
+        except (TypeError, ValueError, OSError, sqlite3.Error) as e:
+            return {"ok": False, "error": str(e)}
+
+    def save_archive_enrichment_settings(self, persona: str, draft: dict) -> dict:
+        """Write enrichment.tier2 through ConfigEditor. Saving never starts work."""
+        validation = self._enrichment_persona(persona)
+        if not validation["ok"]:
+            return validation
+        if not isinstance(draft, dict):
+            return {"ok": False, "error": "Settings must be an object."}
+        try:
+            result = self.config_editor.save(persona, {"enrichment_tier2": draft})
+        except (FileNotFoundError, ValueError, OSError) as e:
+            return {"ok": False, "error": str(e)}
+        if not result.get("changed"):
+            notice = "No changes to save."
+        elif self.remote.is_remote(persona):
+            notice = "Saved on this PC. Sync config.yaml to the box, then restart."
+        elif self._persona_is_running(persona):
+            notice = "Saved. Restart to use the new settings."
+        else:
+            notice = "Saved. The new settings apply the next time this companion starts."
+        return {**result, "notice": notice}
+
+    def _control_tier2(self, persona: str, job_id: str, action: str) -> dict:
+        validation = self._enrichment_persona(persona)
+        if not validation["ok"]:
+            return validation
+        job_id = str(job_id or "")
+        if self.remote.is_remote(persona):
+            # Never the PC's backup copy: it would be overwritten on the next pull.
+            result = self.remote.enrichment(persona, action, job_id)
+            if not result.get("ok"):
+                return {"ok": False, "error": result.get("error")
+                        or "Live controls need the box connection."}
+            return {"ok": True, "job": result["job"]}
+        try:
+            return {"ok": True,
+                    "job": control_tier2(self._persona_database_path(persona), job_id, action)}
+        except (ValueError, OSError, sqlite3.Error) as e:
+            return {"ok": False, "error": str(e)}
+
+    def pause_tier2_enrichment(self, persona: str, job_id: str) -> dict:
+        """Pause archive notes (a running worker stops after its current note)."""
+        return self._control_tier2(persona, job_id, "pause")
+
+    def resume_tier2_enrichment(self, persona: str, job_id: str) -> dict:
+        """Resume paused archive notes without repeating finished ones."""
+        return self._control_tier2(persona, job_id, "resume")
 
     def remove_import_archive_conversation(
         self,

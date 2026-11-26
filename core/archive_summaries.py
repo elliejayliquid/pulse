@@ -761,8 +761,12 @@ def estimate_tier2(conn: sqlite3.Connection, settings: Tier2Settings, *,
     }
 
 
-def tier2_job_status(conn: sqlite3.Connection, job_id: str) -> dict[str, Any]:
-    """Tier 1 status plus rollup progress, spend, and the gate-relevant spec."""
+def tier2_job_status(conn: sqlite3.Connection, job_id: str, *,
+                     ensure: bool = True) -> dict[str, Any]:
+    """Tier 1 status plus rollup progress, spend, and the gate-relevant spec.
+
+    ensure=False never writes (no table creation), for read-only connections.
+    """
     status = enrichment_job_status(conn, job_id)
     extra = conn.execute(
         "SELECT generation_spec, tokens_used FROM legacy_enrichment_jobs WHERE id = ?",
@@ -790,12 +794,13 @@ def tier2_job_status(conn: sqlite3.Connection, job_id: str) -> dict[str, Any]:
     work_done = status["completed_chunks"] + status["completed_rollups"]
     status["progress_percent"] = round(work_done / work_total * 100, 1) if work_total else 0.0
     status["failed_chunks"] = int(status["chunk_counts"].get("failed", 0))
-    _ensure_tier2_tables(conn)
+    if ensure:
+        _ensure_tier2_tables(conn)
     status["failed_rollups"] = int(conn.execute(
         "SELECT COUNT(*) FROM legacy_enrichment_rollup_attempts "
         "WHERE job_id = ? AND attempts >= ?",
         (job_id, MAX_ATTEMPTS),
-    ).fetchone()[0])
+    ).fetchone()[0]) if ensure or _table_exists(conn, "legacy_enrichment_rollup_attempts") else 0
     if status["status"] == "completed":
         # Everything is settled; failures are reported, not hidden in the bar.
         status["progress_percent"] = 100.0

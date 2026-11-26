@@ -146,6 +146,13 @@ class RemoteBridge:
         self._ensure_fresh(force=True)
         return {"ok": True, "status": self.status(persona)}
 
+    def enrichment(self, persona: str, *args: str, timeout: float = 45) -> dict:
+        """`pulse-ctl enrichment <persona> ...` on the box: archive notes status and controls."""
+        try:
+            return _remote().ctl(self._settings(), "enrichment", persona, *args, timeout=timeout)
+        except Exception as e:
+            return _error(e)
+
     def running_on_box(self, persona: str) -> bool:
         with self._lock:
             entry = (self._listing or {}).get(persona) or {}

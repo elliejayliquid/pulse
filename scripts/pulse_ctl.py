@@ -13,6 +13,7 @@ GUI. Every command prints exactly one JSON object on stdout; exit code 0 means
     python scripts/pulse_ctl.py snapshot [<persona>]
     python scripts/pulse_ctl.py version
     python scripts/pulse_ctl.py deploy <sha>
+    python scripts/pulse_ctl.py enrichment <persona> overview|estimate [draft]|pause|resume <job>
 
 Personas run as systemd units pulse@<persona>.service. start/stop/restart go
 through `sudo -n /usr/local/sbin/pulse-unit`, a wrapper that the sudoers rule
@@ -193,6 +194,45 @@ def cmd_log(args: list[str]) -> dict:
         return {"persona": persona, "log": f"No log file yet: logs/{persona}.log"}
     data = path.read_text(encoding="utf-8", errors="replace").splitlines()
     return {"persona": persona, "log": "\n".join(data[-lines:])}
+
+
+def cmd_enrichment(args: list[str]) -> dict:
+    """Archive notes for the GUI's Enrichment window (designs/conversation_import_continuity.md).
+
+    enrichment <persona> overview              read-only coverage + Tier 2 status
+    enrichment <persona> estimate [draft-json] read-only estimate for draft settings
+    enrichment <persona> pause|resume <job_id> the one write: pause/resume Tier 2
+
+    Results carry numbers and labels only: no archive text, notes or key values.
+    """
+    persona, action = _require(args, 2, "enrichment <persona> overview|estimate|pause|resume")
+    _persona_dir(persona)
+    from core.archive_overview import (
+        apply_tier2_draft,
+        archive_enrichment_estimate,
+        archive_enrichment_overview,
+        control_tier2,
+        load_persona_config,
+    )
+
+    config, env, db_path = load_persona_config(APP_ROOT, persona)
+    if action == "overview":
+        return {"overview": archive_enrichment_overview(db_path, config, env=env,
+                                                        source="remote-live")}
+    if action == "estimate":
+        draft = json.loads(args[2]) if len(args) > 2 and args[2] else {}
+        if not isinstance(draft, dict):
+            raise CtlError("The draft must be a JSON object.")
+        pilot = int(args[3]) if len(args) > 3 else None
+        return {"estimate": archive_enrichment_estimate(
+            db_path, apply_tier2_draft(config, draft), env=env, pilot_conversations=pilot)}
+    if action in ("pause", "resume"):
+        job_id = _require(args, 3, f"enrichment <persona> {action} <job_id>")[2]
+        try:
+            return {"job": control_tier2(db_path, job_id, action)}
+        except ValueError as e:
+            raise CtlError(str(e)) from e
+    raise CtlError("Usage: pulse_ctl.py enrichment <persona> overview|estimate|pause|resume")
 
 
 def _editable_path(persona: str, filename: str) -> Path:
@@ -511,6 +551,7 @@ COMMANDS = {
     "snapshot": cmd_snapshot,
     "version": cmd_version,
     "deploy": cmd_deploy,
+    "enrichment": cmd_enrichment,
 }
 
 
