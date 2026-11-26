@@ -581,6 +581,77 @@ def test_config_editor_provider_api_key_env():
         assert 'api_key_env: ""' in config_text
 
 
+def test_config_editor_enrichment_tier2():
+    import yaml
+
+    from core.archive_summaries import tier2_settings
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        persona_dir = root / "personas" / "demo"
+        persona_dir.mkdir(parents=True)
+        (persona_dir / "persona.yaml").write_text("name: Demo\n", encoding="utf-8")
+        (persona_dir / "config.yaml").write_text(
+            "# Demo overlay\nprovider:\n  type: openrouter\n\n"
+            "enrichment:\n  # keep this note\n  tier2:\n    mode: \"off\"\n",
+            encoding="utf-8",
+        )
+        api = PulseAPI(root)
+
+        def save(**tier2):
+            return api.save_persona("demo", {"enrichment_tier2": tier2})
+
+        def settings():
+            text = (persona_dir / "config.yaml").read_text(encoding="utf-8")
+            return tier2_settings(yaml.safe_load(text)), text
+
+        # Local on this PC: saved, comments kept.
+        result = save(mode="local", endpoint="http://127.0.0.1:8013/v1", model="gemma-4-12B")
+        assert result["ok"] is True, result
+        current, text = settings()
+        assert current.mode == "local" and current.model == "gemma-4-12B"
+        assert "# Demo overlay" in text and "# keep this note" in text
+
+        # Local refuses a public address.
+        result = save(endpoint="http://8.8.8.8:8013/v1")
+        assert result["ok"] is False and "local" in result["error"].lower()
+
+        # API needs consent that names the destination, and an allowance.
+        result = save(mode="api", provider="openrouter", model="anthropic/claude-haiku-5.5",
+                      endpoint="")
+        assert result["ok"] is False and "consent" in result["error"], result
+        result = save(mode="api", provider="openrouter", model="anthropic/claude-haiku-5.5",
+                      endpoint="", consent="openrouter")
+        assert result["ok"] is False and "token" in result["error"], result
+        result = save(mode="api", provider="openrouter", model="anthropic/claude-haiku-5.5",
+                      endpoint="", consent="OpenRouter", token_cap=600000)
+        assert result["ok"] is True, result
+        current, _ = settings()
+        assert current.consent == "openrouter" and current.token_cap == 600000
+
+        # Changing the destination does not carry the old consent over.
+        result = save(provider="openai")
+        assert result["ok"] is False and "consent" in result["error"], result
+        assert settings()[0].provider == "openrouter"  # nothing was written
+
+        # Off always saves and keeps the deliberate setup for later.
+        result = save(mode="off")
+        assert result["ok"] is True, result
+        current, _ = settings()
+        assert current.mode == "off" and current.model == "anthropic/claude-haiku-5.5"
+        assert current.token_cap == 600000
+
+        for bad, field in (({"chunk_tokens": 2000}, "enrichment.tier2.chunk_tokens"),
+                           ({"mode": "cloud"}, "Mode"),
+                           ({"provider": "bedrock"}, "Provider"),
+                           ({"token_cap": -1}, "Allowance"),
+                           ({"token_cap": "lots"}, "Allowance"),
+                           ({"api_key_env": "MY KEY"}, "Env Var"),
+                           ({"model": "a\nb"}, "single line")):
+            result = api.preview_persona_save("demo", {"enrichment_tier2": bad})
+            assert result["ok"] is False and field in result["error"], (bad, result)
+
+
 def test_writer_sets_new_top_level_field():
     assert _set_top_level_field("", "model", "Grok") == 'model: "Grok"\n'
 
@@ -757,6 +828,7 @@ if __name__ == "__main__":
     test_config_editor_preview_and_save()
     test_config_editor_rejects_unknown_fields()
     test_config_editor_provider_api_key_env()
+    test_config_editor_enrichment_tier2()
     test_writer_sets_new_top_level_field()
     test_writer_updates_existing_top_level_field()
     test_writer_sets_nested_field_parent_exists()

@@ -27,7 +27,9 @@ from core.archive_summaries import (
     SummarizerUnavailable,
     Tier2Settings,
     _rollups_needed,
+    balanced_order,
     clean_note,
+    estimate_tier2,
     run_one_tier2_step,
     SummarizerRejected,
     endpoint_origin,
@@ -201,9 +203,12 @@ def test_full_run_writes_signed_notes_and_rollups() -> None:
         assert all("<think>" not in r[5] and r[6] == "tiny-local" for r in rows)
         system = fake.calls[0][0]["content"]
         assert '"we" for both' in system and "Mossling" in system and "Lena" in system
-        assert "part 1 of 10" in fake.calls[0][1]["content"]
+        # Balanced order: the newest chat (comet) first, then the oldest (garden).
+        assert "comet" in fake.calls[0][1]["content"]
+        garden_first = next(c for c in fake.calls if "garden" in c[-1]["content"])
+        assert "part 1 of 10" in garden_first[1]["content"]
         assert '"he"' not in system and "third person" in system
-        assert "Lena: About the garden 0" in fake.calls[0][1]["content"]
+        assert "Lena: About the garden 0" in garden_first[1]["content"]
         assert len(fake.calls) == 14
         # Done means done: no more model calls.
         again = run_one_tier2_step(db_path, LOCAL, ai_name="Mossling", user_name="Lena",
@@ -589,6 +594,136 @@ def test_partly_failed_renewal_keeps_the_complete_old_generation() -> None:
         assert by_session["s-comet"] == {(CHUNK_SUMMARY_TYPE, "bigger-local")}
 
 
+def test_balanced_order_spreads_across_history() -> None:
+    # Evenly spaced: newest, oldest, middle, quarters, then the rest.
+    even = [(f"2025-01-{d:02d}T00:00:00", f"k{d}") for d in range(1, 10)]
+    assert balanced_order(even) == [8, 0, 4, 2, 6, 1, 3, 5, 7]
+    # Input order does not matter, only timestamps and keys do.
+    shuffled = [even[i] for i in (5, 2, 8, 0, 7, 1, 4, 6, 3)]
+    assert [shuffled[i] for i in balanced_order(shuffled)] == \
+        [even[i] for i in balanced_order(even)]
+    # The widest time gap wins: a burst of daily chats plus two far-off ones.
+    burst = [("2024-01-01T00:00:00", "old"), ("2026-01-01T00:00:00", "new")] + [
+        (f"2025-12-{d:02d}T00:00:00", f"dec{d}") for d in range(1, 11)]
+    picked = [burst[i][1] for i in balanced_order(burst)]
+    assert picked[:2] == ["new", "old"]
+    # Mid-2025 is nearest the middle of 2024-2026, and the burst is all December.
+    assert picked[2] == "dec1", picked
+    # No timestamps: the middle by position, still every item exactly once.
+    blank = [("", f"k{i}") for i in range(7)]
+    order = balanced_order(blank)
+    assert sorted(order) == list(range(7)) and order[:3] == [6, 0, 3]
+    assert balanced_order([]) == [] and balanced_order([("", "a")]) == [0]
+
+
+def _seed_timeline(db_path: Path, sessions: list[tuple[str, str, int]]) -> None:
+    """sessions: (id, created_at, exchanges). ~600 tokens per exchange."""
+    with closing(sqlite3.connect(db_path)) as conn:
+        ensure_legacy_archive_tables(conn)
+        for session_id, created_at, exchanges in sessions:
+            conn.execute(
+                "INSERT INTO legacy_sessions(id, source, source_conversation_id, title, "
+                "created_at, message_count) VALUES (?, 'test', ?, ?, ?, ?)",
+                (session_id, session_id, f"{session_id} chat", created_at, exchanges * 2),
+            )
+            for i in range(exchanges):
+                for j, role in enumerate(("user", "assistant")):
+                    conn.execute(
+                        "INSERT INTO legacy_messages(session_id, position, role, content, "
+                        "timestamp) VALUES (?, ?, ?, ?, ?)",
+                        (session_id, i * 2 + j, role, f"About the garden {i}" + " lorem" * 190,
+                         created_at),
+                    )
+        conn.commit()
+
+
+TIMELINE = [("s-a", "2025-01-01T10:00:00", 3), ("s-b", "2025-04-01T10:00:00", 4),
+            ("s-c", "2025-07-01T10:00:00", 2), ("s-d", "2025-10-01T10:00:00", 3),
+            ("s-e", "2026-01-01T10:00:00", 3)]
+
+
+def _call_sessions(db_path: Path) -> list[str]:
+    """Session of every note, in the order the notes were written."""
+    with closing(sqlite3.connect(db_path)) as conn:
+        return [r[0] for r in conn.execute(
+            "SELECT session_id FROM legacy_enrichment_artifacts WHERE artifact_type IN (?, ?) "
+            "AND COALESCE(segment_index, 0) = 0 ORDER BY rowid",
+            (CHUNK_SUMMARY_TYPE, ROLLUP_SUMMARY_TYPE))]
+
+
+def test_conversations_finish_one_at_a_time_in_balanced_order() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "mossling.db"
+        _seed_timeline(db_path, TIMELINE)
+        steps = _run_all(db_path, LOCAL, FakeSummarizer())
+        assert steps[-1]["reason"] == "complete", steps[-1]
+        written = _call_sessions(db_path)
+        # Each conversation's notes and rollups are contiguous: never revisited.
+        runs = [s for i, s in enumerate(written) if i == 0 or written[i - 1] != s]
+        # Newest, oldest, middle; then Jul->Jan (184 days) beats Jan->Jul (181).
+        assert runs == ["s-e", "s-a", "s-c", "s-d", "s-b"], runs
+        # ...and a rollup closes each multi-chunk conversation before the next starts.
+        with closing(sqlite3.connect(db_path)) as conn:
+            kinds = [r for r in conn.execute(
+                "SELECT session_id, artifact_type FROM legacy_enrichment_artifacts "
+                "WHERE artifact_type IN (?, ?) AND COALESCE(segment_index, 0) = 0 ORDER BY rowid",
+                (CHUNK_SUMMARY_TYPE, ROLLUP_SUMMARY_TYPE))]
+        first = [k for s, k in kinds if s == "s-e"]
+        assert first[-1] == ROLLUP_SUMMARY_TYPE and kinds[len(first)][0] == "s-a"
+
+
+def test_estimate_is_read_only_and_matches_the_run() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "mossling.db"
+        _seed_timeline(db_path, TIMELINE)
+        with closing(sqlite3.connect(db_path)) as conn:
+            before = conn.execute("SELECT name FROM sqlite_master ORDER BY name").fetchall()
+            est = estimate_tier2(conn, LOCAL, pilot_conversations=2)
+            assert conn.total_changes == 0
+            after = conn.execute("SELECT name FROM sqlite_master ORDER BY name").fetchall()
+        assert before == after  # no job, no enrichment tables
+        assert est["has_archive"] and est["order"] == "balanced"
+        total, pilot = est["total"], est["pilot"]
+        assert total["conversations"] == 5 and pilot["conversations"] == 2
+        assert total["tokens_low"] < total["tokens_high"] < total["allowance"]
+        assert total["input_tokens_high"] + total["output_tokens_high"] == total["tokens_high"]
+        assert est["remaining"]["calls"] == total["calls"]
+
+        steps = _run_all(db_path, LOCAL, FakeSummarizer())
+        job = steps[-1]["job"]
+        assert total["chunks"] == job["total_chunks"]
+        assert total["rollups"] == job["total_rollups"]
+        with closing(sqlite3.connect(db_path)) as conn:
+            done = estimate_tier2(conn, LOCAL)
+        assert done["remaining"]["calls"] == 0 and done["remaining"]["allowance"] == 0
+        assert done["pilot"]["conversations"] == 0
+        # Another model is a new generation: everything is to do again.
+        with closing(sqlite3.connect(db_path)) as conn:
+            other = estimate_tier2(conn, Tier2Settings(**{**LOCAL.__dict__, "model": "other"}))
+        assert other["remaining"]["calls"] == total["calls"]
+
+
+def test_pilot_allowance_finishes_whole_conversations() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "mossling.db"
+        _seed_timeline(db_path, TIMELINE)
+        with closing(sqlite3.connect(db_path)) as conn:
+            pilot = estimate_tier2(conn, LOCAL, pilot_conversations=2)["pilot"]
+        # Bill like a real model would (near the low estimate), under the pilot cap.
+        per_call = pilot["tokens_low"] // pilot["calls"]
+        capped = Tier2Settings(**{**LOCAL.__dict__, "token_cap": pilot["allowance"]})
+        steps = _run_all(db_path, capped, FakeSummarizer(tokens=per_call))
+        assert steps[-1]["reason"] in ("token_cap", "complete"), steps[-1]
+        written = _call_sessions(db_path)
+        # The pilot's two conversations (newest, oldest) are complete.
+        with closing(sqlite3.connect(db_path)) as conn:
+            tops = {r[0] for r in conn.execute(
+                "SELECT session_id FROM legacy_enrichment_artifacts WHERE artifact_type = ?",
+                (ROLLUP_SUMMARY_TYPE,))}
+        assert {"s-e", "s-a"} <= tops, (tops, written)
+        assert written[:1] == ["s-e"]
+
+
 def test_notes_never_keep_a_quoted_secret() -> None:
     # Real gemma-4-12B outputs from the 2026-11-26 local dogfood, plus near misses.
     leaked = [
@@ -615,6 +750,10 @@ def test_notes_never_keep_a_quoted_secret() -> None:
 if __name__ == "__main__":
     test_settings_and_gates()
     test_notes_never_keep_a_quoted_secret()
+    test_balanced_order_spreads_across_history()
+    test_conversations_finish_one_at_a_time_in_balanced_order()
+    test_estimate_is_read_only_and_matches_the_run()
+    test_pilot_allowance_finishes_whole_conversations()
     test_full_run_writes_signed_notes_and_rollups()
     test_unreachable_summarizer_waits_without_spending_attempts()
     test_bad_output_retries_then_completes_with_errors()

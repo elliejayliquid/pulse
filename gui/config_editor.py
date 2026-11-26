@@ -165,6 +165,22 @@ PATH_FIELDS = {
     "lor_data": "LoR Data Folder",
 }
 
+# enrichment.tier2.* — archive notes (designs/conversation_import_continuity.md,
+# "Enrichment settings window"). chunk_tokens and seconds_per_tick stay
+# config-file-only. Whole-config validity reuses tier2_settings()/tier2_gate().
+ENRICHMENT_TIER2_FIELDS = {
+    "mode": "Archive Notes Mode",
+    "provider": "Archive Notes Provider",
+    "endpoint": "Archive Notes Endpoint",
+    "model": "Archive Notes Model",
+    "api_key_env": "Archive Notes API Key Env Var",
+    "consent": "Archive Notes Consent",
+    "token_cap": "Archive Notes Token Allowance",
+}
+TIER2_MODES = ("off", "local", "api")
+TIER2_PROVIDERS = ("", "openrouter", "openai", "anthropic", "custom")
+TIER2_TOKEN_CAP_MAX = 2_000_000_000
+
 
 class ConfigEditor:
     """Preview and apply allowlisted persona edits."""
@@ -253,6 +269,7 @@ class ConfigEditor:
         context = changes.get("context", {}) or {}
         recall = changes.get("recall", {}) or {}
         paths = changes.get("paths", {}) or {}
+        enrichment_tier2 = changes.get("enrichment_tier2", {}) or {}
         # None = untouched; [] = deliberately clear all servers.
         mcp_servers = changes.get("mcp_servers", None)
         if not isinstance(provider, dict):
@@ -275,6 +292,8 @@ class ConfigEditor:
             raise ValueError("Recall changes must be an object.")
         if not isinstance(paths, dict):
             raise ValueError("Path changes must be an object.")
+        if not isinstance(enrichment_tier2, dict):
+            raise ValueError("Archive notes changes must be an object.")
         valid_skills = self._editable_skill_names(persona_dir)
         unknown_identity = sorted(set(identity) - set(IDENTITY_FIELDS))
         unknown_tts = sorted(set(tts) - set(TTS_FIELDS))
@@ -289,6 +308,7 @@ class ConfigEditor:
         unknown_context = sorted(set(context) - set(CONTEXT_FIELDS))
         unknown_recall = sorted(set(recall) - set(RECALL_FIELDS))
         unknown_paths = sorted(set(paths) - set(PATH_FIELDS))
+        unknown_tier2 = sorted(set(enrichment_tier2) - set(ENRICHMENT_TIER2_FIELDS))
         if (
             unknown_identity
             or unknown_tts
@@ -303,6 +323,7 @@ class ConfigEditor:
             or unknown_context
             or unknown_recall
             or unknown_paths
+            or unknown_tier2
         ):
             unknown = (
                 unknown_identity
@@ -318,6 +339,7 @@ class ConfigEditor:
                 + [f"context.{name}" for name in unknown_context]
                 + [f"context.recall.{name}" for name in unknown_recall]
                 + [f"paths.{name}" for name in unknown_paths]
+                + [f"enrichment.tier2.{name}" for name in unknown_tier2]
             )
             raise ValueError(f"Unsupported field(s): {', '.join(unknown)}")
 
@@ -381,6 +403,10 @@ class ConfigEditor:
             "paths": {
                 key: self._clean_text(value, PATH_FIELDS[key])
                 for key, value in paths.items()
+            },
+            "enrichment_tier2": {
+                key: self._clean_tier2_value(key, value)
+                for key, value in enrichment_tier2.items()
             },
         }
 
@@ -664,6 +690,61 @@ class ConfigEditor:
             raise ValueError(f"{label} must be between {low} and {high}.")
         return value
 
+    def _clean_tier2_value(self, key: str, value: Any) -> str | int:
+        label = ENRICHMENT_TIER2_FIELDS[key]
+        if key == "token_cap":
+            if type(value) is not int:
+                raise ValueError(f"{label} must be a whole number.")
+            if not 0 <= value <= TIER2_TOKEN_CAP_MAX:
+                raise ValueError(f"{label} must be between 0 and {TIER2_TOKEN_CAP_MAX:,}.")
+            return value
+        text = self._clean_text(value, label).strip()
+        if "\n" in text or "\r" in text:
+            raise ValueError(f"{label} must be a single line.")
+        if key == "mode":
+            text = text.lower()
+            if text not in TIER2_MODES:
+                raise ValueError(f"{label} must be one of: {', '.join(TIER2_MODES)}.")
+        elif key == "provider":
+            text = text.lower()
+            if text not in TIER2_PROVIDERS:
+                raise ValueError(f"{label} must be one of: {', '.join(p for p in TIER2_PROVIDERS if p)}.")
+        elif key == "api_key_env":
+            if text and not MCP_ENV_KEY_RE.match(text):
+                raise ValueError(f"{label} must be an environment variable name.")
+        elif key == "consent":
+            text = text.lower()
+        return text
+
+    def _check_tier2(self, config_text: str) -> None:
+        """Refuse a config whose archive notes would be gated (consent, key, host...).
+
+        Off always saves, so a deliberate setup survives being switched off.
+        Uses the same tier2_settings()/tier2_gate() the worker uses, on the
+        base config merged with the edited persona config.
+        """
+        import yaml
+
+        from core.archive_summaries import tier2_gate, tier2_settings
+
+        def merge(base: dict, overlay: dict) -> dict:
+            out = dict(base)
+            for key, value in (overlay or {}).items():
+                out[key] = (merge(out[key], value)
+                            if isinstance(out.get(key), dict) and isinstance(value, dict)
+                            else value)
+            return out
+
+        base_path = self.root / "config.yaml"
+        base = yaml.safe_load(base_path.read_text(encoding="utf-8")) if base_path.exists() else {}
+        overlay = yaml.safe_load(config_text) or {}
+        settings = tier2_settings(merge(base or {}, overlay))
+        if settings.mode == "off":
+            return
+        gate = tier2_gate(settings)
+        if gate:
+            raise ValueError(f"Archive notes can't be saved yet: {gate}")
+
     def _clean_context_value(self, key: str, value: Any, valid_skills: set[str]) -> list[str]:
         if key != "inject_skills":
             raise ValueError(f"Unsupported field: context.{key}")
@@ -726,6 +807,7 @@ class ConfigEditor:
             or changes["context"]
             or changes["recall"]
             or changes["paths"]
+            or changes["enrichment_tier2"]
             or changes.get("mcp_servers") is not None
         ):
             config_path = persona_dir / "config.yaml"
@@ -760,6 +842,10 @@ class ConfigEditor:
                 updated = _set_deep_nested_field(
                     updated, ["skills", "mcp", "servers"], changes["mcp_servers"]
                 )
+            for key, value in changes["enrichment_tier2"].items():
+                updated = _set_deep_nested_field(updated, ["enrichment", "tier2", key], value)
+            if changes["enrichment_tier2"]:
+                self._check_tier2(updated)
             rendered.append({"path": config_path, "original": original, "updated": updated})
         return rendered
 

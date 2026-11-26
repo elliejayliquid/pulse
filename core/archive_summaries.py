@@ -62,6 +62,9 @@ from core.embeddings import embedding_to_blob
 logger = logging.getLogger(__name__)
 
 TIER2_PLANNER_VERSION = "summary-chunks-v1"
+# Which order conversations are worked in. Part of the job id (not the chunk
+# ids), so changing it replans without orphaning chunk rows.
+TIER2_ORDER_VERSION = "balanced-v1"
 TIER2_PROMPT_VERSION = "archive-notes-v5"  # v5: never copy passwords/keys
 TIER2_CHUNK_TOKEN_BUDGET = 3000
 CHUNK_SUMMARY_TYPE = "chunk_summary"
@@ -449,21 +452,91 @@ def clean_note(text: str) -> str:
 
 # ── Planning ────────────────────────────────────────────────────────────
 
-def plan_tier2_summaries(conn: sqlite3.Connection, settings: Tier2Settings) -> dict[str, Any]:
-    """Persist an idempotent Tier 2 plan for the current archive and summarizer."""
-    ensure_enrichment_tables(conn)
+def _parse_timestamp(value: Any) -> float | None:
+    """Seconds since the epoch for an ISO-ish timestamp, or None when unusable."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def balanced_order(items: list[tuple[Any, Any]]) -> list[int]:
+    """Rank conversations "Balanced across history"; returns input indexes, best first.
+
+    ``items`` are ``(timestamp, stable_key)`` pairs. The newest conversation
+    comes first, then the oldest, then repeatedly the one nearest the middle
+    of the widest remaining time gap: middle, quarter points, eighths... so a
+    small allowance spreads its finished conversations across the years.
+
+    The order depends only on the whole archive, never on how much is done
+    per run: five runs of one conversation pick what one run of five would.
+    Missing or equal timestamps fall back to the middle by position.
+    """
+    n = len(items)
+    if n == 0:
+        return []
+    # Unusable timestamps sort first (by key) and make their gaps positional.
+    keyed = sorted(
+        range(n),
+        key=lambda i: (_parse_timestamp(items[i][0]) is not None,
+                       _parse_timestamp(items[i][0]) or 0.0, str(items[i][1])),
+    )
+    times = [_parse_timestamp(items[i][0]) for i in keyed]
+    ranked: list[int] = [n - 1] if n == 1 else [n - 1, 0]
+
+    def span(lo: int, hi: int) -> float:
+        if times[lo] is None or times[hi] is None:
+            return 0.0
+        return max(0.0, times[hi] - times[lo])
+
+    def pick(lo: int, hi: int) -> int:
+        index_mid = (lo + hi) / 2
+        if span(lo, hi) <= 0:
+            return (lo + hi) // 2
+        target = (times[lo] + times[hi]) / 2
+        return min(range(lo + 1, hi),
+                   key=lambda i: (abs(times[i] - target), abs(i - index_mid), i))
+
+    import heapq
+    # Widest time gap first; equal gaps (e.g. no timestamps) by how many
+    # conversations they hold, then by position.
+    gaps: list[tuple[float, int, int, int]] = []
+
+    def push(lo: int, hi: int) -> None:
+        if hi - lo >= 2:
+            heapq.heappush(gaps, (-span(lo, hi), -(hi - lo - 1), lo, hi))
+
+    if n > 1:
+        push(0, n - 1)
+    while gaps:
+        _, _, lo, hi = heapq.heappop(gaps)
+        mid = pick(lo, hi)
+        ranked.append(mid)
+        push(lo, mid)
+        push(mid, hi)
+    return [keyed[i] for i in ranked]
+
+
+def _tier2_inventory(conn: sqlite3.Connection, settings: Tier2Settings) -> dict[str, Any]:
+    """Read-only plan of the archive: chunks per conversation, in Balanced order.
+
+    Shared by the real planner and the estimate, so the window's numbers are
+    the numbers a run would use. Reads only legacy_sessions/legacy_messages.
+    """
     sessions = conn.execute(
-        "SELECT id, source, source_conversation_id FROM legacy_sessions "
+        "SELECT id, source, source_conversation_id, created_at FROM legacy_sessions "
         "ORDER BY created_at, id"
     ).fetchall()
-    if not sessions:
-        raise ValueError("Add at least one chat to searchable history before planning summaries.")
     now = _now()
-    planned: list[dict[str, Any]] = []
+    conversations: list[dict[str, Any]] = []
     fingerprints: list[str] = []
-    total_messages = 0
-    total_tokens = 0
-    for session_id, source, source_id in sessions:
+    for session_id, source, source_id, created_at in sessions:
         rows = conn.execute(
             "SELECT id, position, role, content, timestamp FROM legacy_messages "
             "WHERE session_id = ? AND role IN ('user', 'assistant') ORDER BY position, id",
@@ -477,16 +550,44 @@ def plan_tier2_summaries(conn: sqlite3.Connection, settings: Tier2Settings) -> d
         for chunk in chunks:
             # Distinct ids from Tier 1 chunks over the same messages.
             chunk["id"] = f"chunk_{_digest(TIER2_PLANNER_VERSION, chunk['id'])[:28]}"
-        planned.extend(chunks)
-        total_messages += sum(int(c["message_count"]) for c in chunks)
-        total_tokens += sum(min(int(c["estimated_tokens"]), TRANSCRIPT_CHAR_CAP // 4)
-                            for c in chunks)
+        conversations.append({
+            "session_id": str(session_id),
+            "created_at": str(created_at or ""),
+            "key": f"{source or ''}\x1f{source_id or ''}\x1f{session_id}",
+            "chunks": chunks,
+            "transcript_tokens": sum(min(int(c["estimated_tokens"]), TRANSCRIPT_CHAR_CAP // 4)
+                                     for c in chunks),
+        })
         fingerprints.append(_digest(str(session_id), str(source or ""), str(source_id or ""),
                                     *(c["content_fingerprint"] for c in chunks)))
+    order = balanced_order([(c["created_at"], c["key"]) for c in conversations])
+    return {
+        "conversations": [conversations[i] for i in order],
+        "archive_fingerprint": _digest(TIER2_PLANNER_VERSION, TIER2_ORDER_VERSION,
+                                       str(settings.chunk_tokens), *fingerprints),
+        "first_date": conversations[0]["created_at"] if conversations else "",
+        "last_date": conversations[-1]["created_at"] if conversations else "",
+    }
+
+
+def plan_tier2_summaries(conn: sqlite3.Connection, settings: Tier2Settings) -> dict[str, Any]:
+    """Persist an idempotent Tier 2 plan for the current archive and summarizer.
+
+    Chunk ordinals follow the Balanced order, conversation by conversation, so
+    the worker finishes one conversation (notes and rollup) before the next.
+    """
+    ensure_enrichment_tables(conn)
+    if not conn.execute("SELECT 1 FROM legacy_sessions LIMIT 1").fetchone():
+        raise ValueError("Add at least one chat to searchable history before planning summaries.")
+    inventory = _tier2_inventory(conn, settings)
+    now = _now()
+    planned = [chunk for conv in inventory["conversations"] for chunk in conv["chunks"]]
     if not planned:
         raise ValueError("Searchable history has no usable dialogue to summarize.")
+    total_messages = sum(int(c["message_count"]) for c in planned)
+    total_tokens = sum(conv["transcript_tokens"] for conv in inventory["conversations"])
 
-    archive_fingerprint = _digest(TIER2_PLANNER_VERSION, str(settings.chunk_tokens), *fingerprints)
+    archive_fingerprint = inventory["archive_fingerprint"]
     job_id = f"summary_{_digest(archive_fingerprint, settings.spec)[:24]}"
     inserted = conn.execute(
         "INSERT OR IGNORE INTO legacy_enrichment_jobs("
@@ -495,7 +596,7 @@ def plan_tier2_summaries(conn: sqlite3.Connection, settings: Tier2Settings) -> d
         "total_messages, estimated_tokens, created_at, updated_at, generation_spec"
         ") VALUES (?, 'archive', '', 2, 'queued', 'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (job_id, TIER2_PLANNER_VERSION, archive_fingerprint, settings.chunk_tokens,
-         len(fingerprints), len(planned), total_messages, total_tokens, now, now,
+         len(inventory["conversations"]), len(planned), total_messages, total_tokens, now, now,
          settings.spec),
     ).rowcount
     for ordinal, chunk in enumerate(planned):
@@ -523,14 +624,141 @@ def plan_tier2_summaries(conn: sqlite3.Connection, settings: Tier2Settings) -> d
     return result
 
 
+# Token model per call, as (low, high). Calibrated on two full runs over the
+# Mossling copy: Haiku 5.5 on OpenRouter (2026-11-13) sits at the high end
+# (chat text ~1.3x chars/4), gemma-4-12B locally (2026-11-26: 510k actual
+# against 460k-696k) near the low end (~0.85x).
+TEXT_TOKEN_FACTOR = (0.85, 1.3)
+CHUNK_PROMPT_TOKENS = 450          # style rules + framing around the transcript
+CHUNK_OUTPUT_TOKENS = (150, 350)
+ROLLUP_INPUT_TOKENS = (1500, 2600)  # up to 8 notes + rules
+ROLLUP_OUTPUT_TOKENS = (200, 400)
+ALLOWANCE_MARGIN = 0.10            # shown to the human with the allowance
+PILOT_CONVERSATIONS = 5
+
+
+def _token_range(transcript_tokens: int, chunks: int, rollups: int) -> dict[str, int]:
+    low_in = transcript_tokens * TEXT_TOKEN_FACTOR[0] + chunks * CHUNK_PROMPT_TOKENS \
+        + rollups * ROLLUP_INPUT_TOKENS[0]
+    high_in = transcript_tokens * TEXT_TOKEN_FACTOR[1] + chunks * CHUNK_PROMPT_TOKENS \
+        + rollups * ROLLUP_INPUT_TOKENS[1]
+    low_out = chunks * CHUNK_OUTPUT_TOKENS[0] + rollups * ROLLUP_OUTPUT_TOKENS[0]
+    high_out = chunks * CHUNK_OUTPUT_TOKENS[1] + rollups * ROLLUP_OUTPUT_TOKENS[1]
+    return {
+        "input_tokens_low": int(low_in), "input_tokens_high": int(high_in),
+        "output_tokens_low": int(low_out), "output_tokens_high": int(high_out),
+        "tokens_low": int(low_in + low_out), "tokens_high": int(high_in + high_out),
+    }
+
+
 def estimate_tier2_tokens(job: dict[str, Any]) -> int:
-    """Rough total model tokens: transcripts + prompts + notes + rollups."""
-    chunks = int(job.get("total_chunks") or 0)
-    rollups = int(job.get("total_rollups") or 0)
-    # Calibrated on a real API run (Mossling copy, 2026-11-13): chat text
-    # tokenizes ~1.3x the chars/4 estimate; prompt + note add ~800 per chunk;
-    # a rollup call is ~2,800 tokens.
-    return int(int(job.get("estimated_tokens") or 0) * 1.3) + chunks * 800 + rollups * 2800
+    """Upper-end total model tokens for a planned job (for logs)."""
+    return _token_range(int(job.get("estimated_tokens") or 0),
+                        int(job.get("total_chunks") or 0),
+                        int(job.get("total_rollups") or 0))["tokens_high"]
+
+
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    return bool(conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone())
+
+
+def _rollup_levels(chunk_count: int) -> int:
+    """How many rollup levels a conversation of n chunk notes needs (0 for one)."""
+    levels, level = 0, chunk_count
+    while level > 1:
+        level = math.ceil(level / ROLLUP_GROUP_SIZE)
+        levels += 1
+    return levels
+
+
+def estimate_tier2(conn: sqlite3.Connection, settings: Tier2Settings, *,
+                   pilot_conversations: int = PILOT_CONVERSATIONS) -> dict[str, Any]:
+    """Read-only Tier 2 estimate for the archive: no job, no writes, no model call.
+
+    Counts what the planner would plan, subtracts notes already written by
+    this generation (same mode/provider/model and prompt), and sizes three
+    allowances: a pilot of about ``pilot_conversations`` whole conversations
+    in Balanced order, the full remaining run, and the per-call headroom the
+    cap needs (a call only starts if its worst case still fits).
+    """
+    inventory = _tier2_inventory(conn, settings)
+    generation = settings.generation_fingerprint
+    done_chunk_fps: set[str] = set()
+    done_rollups: dict[str, dict[int, int]] = {}
+    if _table_exists(conn, "legacy_enrichment_artifacts"):
+        done_chunk_fps = {str(r[0]) for r in conn.execute(
+            "SELECT content_fingerprint FROM legacy_enrichment_artifacts "
+            "WHERE artifact_type = ? AND generation_fingerprint = ? AND status = 'completed'",
+            (CHUNK_SUMMARY_TYPE, generation),
+        )}
+        for session_id, level, count in conn.execute(
+            "SELECT session_id, hierarchy_level, COUNT(DISTINCT content_fingerprint) "
+            "FROM legacy_enrichment_artifacts WHERE artifact_type = ? "
+            "AND generation_fingerprint = ? AND status = 'completed' "
+            "AND COALESCE(segment_index, 0) = 0 GROUP BY session_id, hierarchy_level",
+            (ROLLUP_SUMMARY_TYPE, generation),
+        ):
+            done_rollups.setdefault(str(session_id), {})[int(level)] = int(count)
+
+    total = {"conversations": 0, "chunks": 0, "rollups": 0, "transcript_tokens": 0}
+    remaining = dict(total)
+    pilot = dict(total)
+    remaining_order: list[dict[str, Any]] = []
+    max_reserve = 0
+    for conv in inventory["conversations"]:
+        chunks = conv["chunks"]
+        n = len(chunks)
+        rollups = _rollups_needed(n)
+        total["conversations"] += 1
+        total["chunks"] += n
+        total["rollups"] += rollups
+        total["transcript_tokens"] += conv["transcript_tokens"]
+        # The cap's per-call reserve is UTF-8 bytes; chars/4 tokens => ~4 bytes each.
+        for chunk in chunks:
+            max_reserve = max(max_reserve, min(int(chunk["estimated_tokens"]),
+                                               TRANSCRIPT_CHAR_CAP // 4) * 4)
+        todo = [c for c in chunks if c["content_fingerprint"] not in done_chunk_fps]
+        top = _rollup_levels(n)
+        session_rollups = done_rollups.get(conv["session_id"], {})
+        complete = not todo and (top == 0 or session_rollups.get(top, 0) > 0)
+        if complete:
+            continue
+        todo_tokens = sum(min(int(c["estimated_tokens"]), TRANSCRIPT_CHAR_CAP // 4) for c in todo)
+        todo_rollups = max(0, rollups - sum(session_rollups.values()))
+        item = {"chunks": len(todo), "rollups": todo_rollups, "transcript_tokens": todo_tokens}
+        remaining_order.append(item)
+        remaining["conversations"] += 1
+        for key in ("chunks", "rollups", "transcript_tokens"):
+            remaining[key] += item[key]
+        if len(remaining_order) <= max(0, int(pilot_conversations)):
+            pilot["conversations"] += 1
+            for key in ("chunks", "rollups", "transcript_tokens"):
+                pilot[key] += item[key]
+    # Rollup calls reserve their notes plus output; chunk calls dominate.
+    max_reserve += (FRAMING_TOKENS_PER_MESSAGE * 2 + FRAMING_TOKENS_PER_CALL
+                    + 600 + CHUNK_PROMPT_TOKENS * 4)
+
+    def sized(part: dict[str, int]) -> dict[str, Any]:
+        tokens = _token_range(part["transcript_tokens"], part["chunks"], part["rollups"])
+        allowance = (int(math.ceil(tokens["tokens_high"] * (1 + ALLOWANCE_MARGIN))) + max_reserve
+                     if part["chunks"] or part["rollups"] else 0)
+        return {**part, "calls": part["chunks"] + part["rollups"], **tokens,
+                "allowance": allowance}
+
+    return {
+        "has_archive": bool(inventory["conversations"]),
+        "first_date": inventory["first_date"],
+        "last_date": inventory["last_date"],
+        "order": "balanced",
+        "total": sized(total),
+        "remaining": sized(remaining),
+        "pilot": sized(pilot),
+        "margin": ALLOWANCE_MARGIN,
+        "max_call_reserve": max_reserve,
+        "generation_spec": settings.spec,
+    }
 
 
 def tier2_job_status(conn: sqlite3.Connection, job_id: str) -> dict[str, Any]:
@@ -648,16 +876,20 @@ def run_one_tier2_step(
             conn.commit()
 
         summarize = summarizer or make_summarizer(settings)
-        chunk_result = _summarize_next_chunk(conn, job["id"], settings, summarize, encoder,
-                                             ai_name, user_name)
-        if chunk_result is not None:
-            chunk_result["job"] = tier2_job_status(conn, job["id"])
-            return chunk_result
+        # Rollups first: a conversation whose chunk notes are all written gets
+        # its rollup before the next conversation starts. With chunk ordinals in
+        # Balanced order this finishes whole conversations one at a time, so a
+        # small allowance leaves complete conversations, not loose notes.
         rollup_result = _roll_up_next_group(conn, job["id"], settings, summarize, encoder,
                                             ai_name, user_name)
         if rollup_result is not None:
             rollup_result["job"] = tier2_job_status(conn, job["id"])
             return rollup_result
+        chunk_result = _summarize_next_chunk(conn, job["id"], settings, summarize, encoder,
+                                             ai_name, user_name)
+        if chunk_result is not None:
+            chunk_result["job"] = tier2_job_status(conn, job["id"])
+            return chunk_result
         final = tier2_job_status(conn, job["id"])
         if final["status"] != "completed":
             _retire_older_notes(conn, job["id"], settings.generation_fingerprint)
@@ -892,14 +1124,26 @@ def _wait_for_summarizer(conn: sqlite3.Connection, job_id: str,
 
 
 def _roll_up_next_group(conn, job_id, settings, summarize, encoder, ai_name, user_name):
-    """Write the next missing rollup note for a conversation whose chunks are done."""
+    """Write the next missing rollup note for a conversation whose chunks are done.
+
+    Runs before every chunk claim, so conversations that already have their
+    top rollup (one note spanning the first to the last chunk) are skipped in
+    SQL instead of being re-walked on every step.
+    """
     sessions = conn.execute(
-        "SELECT c.session_id, MIN(jc.ordinal) FROM legacy_enrichment_job_chunks jc "
-        "JOIN legacy_enrichment_chunks c ON c.id = jc.chunk_id WHERE jc.job_id = ? "
-        "GROUP BY c.session_id "
-        "HAVING COUNT(*) > 1 AND SUM(jc.status IN ('pending', 'running')) = 0 "
-        "ORDER BY MIN(jc.ordinal)",
-        (job_id,),
+        "SELECT s.session_id, s.first_ordinal FROM ("
+        "  SELECT c.session_id, MIN(jc.ordinal) AS first_ordinal, "
+        "  MIN(c.first_message_id) AS first_id, MAX(c.last_message_id) AS last_id "
+        "  FROM legacy_enrichment_job_chunks jc "
+        "  JOIN legacy_enrichment_chunks c ON c.id = jc.chunk_id WHERE jc.job_id = ? "
+        "  GROUP BY c.session_id "
+        "  HAVING COUNT(*) > 1 AND SUM(jc.status IN ('pending', 'running')) = 0"
+        ") s WHERE NOT EXISTS (SELECT 1 FROM legacy_enrichment_artifacts a "
+        "  WHERE a.artifact_type = ? AND a.session_id = s.session_id "
+        "  AND a.generation_fingerprint = ? AND a.status = 'completed' "
+        "  AND a.first_message_id = s.first_id AND a.last_message_id = s.last_id) "
+        "ORDER BY s.first_ordinal",
+        (job_id, ROLLUP_SUMMARY_TYPE, settings.generation_fingerprint),
     ).fetchall()
     for session_id, _ in sessions:
         result = _roll_up_session(conn, job_id, str(session_id), settings, summarize,
