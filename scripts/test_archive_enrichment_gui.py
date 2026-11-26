@@ -257,6 +257,118 @@ def test_overview_without_archive_or_db() -> None:
         assert local["tier2"]["status"] == "no_archive"
 
 
+CATALOGUE = {"data": [
+    {"id": "anthropic/claude-haiku-5.5", "pricing": {"prompt": "0.0000001", "completion": "0.0000005"}},
+    {"id": "openrouter/auto", "pricing": {"prompt": "-1", "completion": "-1"}},
+    {"id": "broken/model", "pricing": {"prompt": "n/a"}},
+    {"id": "fee/model", "pricing": {"prompt": "0.000001", "completion": "0.000002", "request": "0.001"}},
+]}
+
+
+def test_price_snapshot_caches_refreshes_and_survives_failure() -> None:
+    from core.archive_pricing import openrouter_snapshot, parse_catalogue
+
+    models = parse_catalogue(CATALOGUE)
+    assert set(models) == {"anthropic/claude-haiku-5.5", "fee/model"}  # no variable/broken
+    assert models["fee/model"]["request"] == 0.001
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = Path(tmp) / "gui_data" / "price_cache.json"
+        calls = []
+
+        def fetch():
+            calls.append(1)
+            return CATALOGUE
+
+        first = openrouter_snapshot(cache, fetch=fetch)
+        assert first["error"] == "" and first["checked_at"] and len(calls) == 1
+        again = openrouter_snapshot(cache, fetch=fetch)  # fresh cache: no fetch
+        assert len(calls) == 1 and again["checked_at"] == first["checked_at"]
+        openrouter_snapshot(cache, refresh=True, fetch=fetch)
+        assert len(calls) == 2
+
+        def offline():
+            raise ConnectionError("no network")
+
+        stale = openrouter_snapshot(cache, refresh=True, fetch=offline)
+        assert "no network" in stale["error"] and "anthropic/claude-haiku-5.5" in stale["models"]
+        nothing = openrouter_snapshot(Path(tmp) / "empty.json", fetch=offline)
+        assert nothing["models"] == {} and nothing["error"]
+
+
+def test_cost_ranges_price_input_and_output_separately() -> None:
+    from core.archive_pricing import cost_range, price_for
+
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = Path(tmp) / "price_cache.json"
+
+        def fetch():
+            return CATALOGUE
+
+        haiku = price_for({"mode": "api", "provider": "openrouter",
+                           "model": "anthropic/claude-haiku-5.5"}, cache_path=cache, fetch=fetch)
+        assert haiku["status"] == "priced" and abs(haiku["input_per_mtok"] - 0.10) < 1e-9
+        part = {"calls": 10, "input_tokens_low": 1_000_000, "input_tokens_high": 2_000_000,
+                "output_tokens_low": 100_000, "output_tokens_high": 200_000}
+        cost = cost_range(part, haiku)
+        assert cost == {"usd_low": 0.15, "usd_high": 0.3}, cost  # 0.10 + 0.05 / 0.20 + 0.10
+        fee = price_for({"mode": "api", "provider": "openrouter", "model": "fee/model"},
+                        cache_path=cache, fetch=fetch)
+        assert cost_range(part, fee)["usd_low"] == round(1.0 + 0.2 + 0.01, 4)
+
+        def no_network():
+            raise AssertionError("must not fetch")
+
+        local = price_for({"mode": "local"}, cache_path=cache, fetch=no_network)
+        assert local["status"] == "free" and cost_range(part, local) == {"usd_low": 0.0,
+                                                                         "usd_high": 0.0}
+        direct = price_for({"mode": "api", "provider": "anthropic", "model": "claude-haiku-5-5"},
+                           cache_path=cache, fetch=no_network)
+        assert direct["status"] == "unavailable" and cost_range(part, direct) is None
+        router = price_for({"mode": "api", "provider": "openrouter", "model": "openrouter/auto"},
+                           cache_path=cache, fetch=fetch)
+        assert router["status"] == "unavailable" and cost_range(part, router) is None
+        assert price_for({"mode": "off"}, cache_path=cache, fetch=no_network)["status"] == "off"
+
+
+def test_preview_route_adds_pricing_without_touching_the_network_for_local() -> None:
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _make_persona(root)
+        (root / "personas" / "demo" / ".env").write_text("OPENROUTER_API_KEY=x\n", encoding="utf-8")
+        api = PulseAPI(root)
+
+        def boom():
+            raise AssertionError("local previews must not fetch prices")
+
+        with patch("core.archive_pricing._fetch_catalogue", boom):
+            local = api.preview_archive_enrichment("demo")
+        pricing = local["preview"]["pricing"]
+        assert pricing["status"] == "free" and pricing["costs"]["pilot"]["usd_high"] == 0.0
+
+        with patch("core.archive_pricing._fetch_catalogue", lambda: CATALOGUE):
+            paid = api.preview_archive_enrichment(
+                "demo", {"mode": "api", "provider": "openrouter",
+                         "model": "anthropic/claude-haiku-5.5", "endpoint": ""})
+            unknown = api.preview_archive_enrichment(
+                "demo", {"mode": "api", "provider": "openrouter", "model": "who/knows",
+                         "endpoint": ""})
+        costs = paid["preview"]["pricing"]["costs"]
+        assert 0 < costs["pilot"]["usd_low"] < costs["pilot"]["usd_high"]
+        assert costs["pilot"]["usd_high"] <= costs["total"]["usd_high"]
+        assert paid["preview"]["pricing"]["checked_at"]
+        assert (root / "gui_data" / "price_cache.json").is_file()
+        assert unknown["preview"]["pricing"]["status"] == "unavailable"
+        assert unknown["preview"]["pricing"]["costs"]["pilot"] is None  # no invented dollars
+        assert unknown["preview"]["estimate"]["pilot"]["tokens_high"] > 0  # tokens still shown
+
+        with patch("core.archive_pricing._fetch_catalogue", lambda: CATALOGUE):
+            refreshed = api.refresh_archive_enrichment_prices()
+        assert refreshed["ok"] and refreshed["models"] == 2
+        _no_leaks([local, paid, unknown, refreshed])
+
+
 if __name__ == "__main__":
     test_local_overview_preview_and_read_only()
     test_save_validates_and_never_starts_work()
@@ -264,4 +376,7 @@ if __name__ == "__main__":
     test_remote_routes_go_to_the_box_and_never_write_the_backup()
     test_state_mapping_names_every_case()
     test_overview_without_archive_or_db()
+    test_price_snapshot_caches_refreshes_and_survives_failure()
+    test_cost_ranges_price_input_and_output_separately()
+    test_preview_route_adds_pricing_without_touching_the_network_for_local()
     print("[OK] archive enrichment GUI routes")

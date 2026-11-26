@@ -625,7 +625,7 @@ def plan_tier2_summaries(conn: sqlite3.Connection, settings: Tier2Settings) -> d
 
 
 # Token model per call, as (low, high). Calibrated on two full runs over the
-# Mossling copy: Haiku 5.5 on OpenRouter (2026-11-13) sits at the high end
+# Wren copy: Haiku 5.5 on OpenRouter (2026-11-13) sits at the high end
 # (chat text ~1.3x chars/4), gemma-4-12B locally (2026-11-26: 510k actual
 # against 460k-696k) near the low end (~0.85x).
 TEXT_TOKEN_FACTOR = (0.85, 1.3)

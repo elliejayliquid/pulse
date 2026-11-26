@@ -2,7 +2,7 @@
 
 A fake summarizer and a tiny topic encoder stand in for the LLM and MiniLM,
 so these run fast and offline. Real-model dogfood happens on a scratch copy
-of the Mossling test persona (designs/conversation_import_continuity.md).
+of the Wren test persona (designs/conversation_import_continuity.md).
 """
 
 import asyncio
@@ -74,7 +74,7 @@ class FakeSummarizer:
         body = messages[-1]["content"].lower()
         topics = sorted({w for w in re.findall(r"[a-z]+", body) if w in VOCAB})
         return (f"<think>plan</think>We talked about {', '.join(topics) or 'the day'}. "
-                "Lena shared her plans and I answered.\nTone: warm"), self.tokens
+                "Robin shared her plans and I answered.\nTone: warm"), self.tokens
 
 
 def _seed(db_path: Path, sessions: dict[str, tuple[str, int]]) -> None:
@@ -103,7 +103,7 @@ def _seed(db_path: Path, sessions: dict[str, tuple[str, int]]) -> None:
 def _run_all(db_path: Path, settings: Tier2Settings, summarizer, limit: int = 200) -> list[dict]:
     steps = []
     for _ in range(limit):
-        step = run_one_tier2_step(db_path, settings, ai_name="Mossling", user_name="Lena",
+        step = run_one_tier2_step(db_path, settings, ai_name="Wren", user_name="Robin",
                                   summarizer=summarizer, encoder=encode)
         steps.append(step)
         if not step.get("worked"):
@@ -202,16 +202,16 @@ def test_full_run_writes_signed_notes_and_rollups() -> None:
         assert top[4] == max(r[4] for r in garden_spans)
         assert all("<think>" not in r[5] and r[6] == "tiny-local" for r in rows)
         system = fake.calls[0][0]["content"]
-        assert '"we" for both' in system and "Mossling" in system and "Lena" in system
+        assert '"we" for both' in system and "Wren" in system and "Robin" in system
         # Balanced order: the newest chat (comet) first, then the oldest (garden).
         assert "comet" in fake.calls[0][1]["content"]
         garden_first = next(c for c in fake.calls if "garden" in c[-1]["content"])
         assert "part 1 of 10" in garden_first[1]["content"]
         assert '"he"' not in system and "third person" in system
-        assert "Lena: About the garden 0" in garden_first[1]["content"]
+        assert "Robin: About the garden 0" in garden_first[1]["content"]
         assert len(fake.calls) == 14
         # Done means done: no more model calls.
-        again = run_one_tier2_step(db_path, LOCAL, ai_name="Mossling", user_name="Lena",
+        again = run_one_tier2_step(db_path, LOCAL, ai_name="Wren", user_name="Robin",
                                    summarizer=fake, encoder=encode)
         assert again["reason"] == "job_completed" and len(fake.calls) == 14
 
@@ -222,7 +222,7 @@ def test_unreachable_summarizer_waits_without_spending_attempts() -> None:
         _seed(db_path, {"s-garden": ("garden", 2)})
         down = FakeSummarizer(fail_with=SummarizerUnavailable("connection refused"))
         for _ in range(4):
-            step = run_one_tier2_step(db_path, LOCAL, ai_name="Mossling", user_name="Lena",
+            step = run_one_tier2_step(db_path, LOCAL, ai_name="Wren", user_name="Robin",
                                       summarizer=down, encoder=encode)
             assert step["reason"] == "summarizer_unavailable"
         with closing(sqlite3.connect(db_path)) as conn:
@@ -306,7 +306,7 @@ def test_token_cap_holds_against_dense_text_and_raising_it_resumes() -> None:
         assert attempts and all(a == 0 for a in attempts), attempts
         # Still paused on the next tick, with no call made.
         calls = len(fake.calls)
-        again = run_one_tier2_step(db_path, api, ai_name="Mossling", user_name="Lena",
+        again = run_one_tier2_step(db_path, api, ai_name="Wren", user_name="Robin",
                                    summarizer=fake, encoder=encode)
         assert again["reason"] == "token_cap" and len(fake.calls) == calls
         # The old chars/2 estimate would have under-reserved this text: the
@@ -424,7 +424,7 @@ def test_engine_runs_summaries_only_when_opted_in() -> None:
 
     engine = PulseEngine.__new__(PulseEngine)
     engine.db = SimpleNamespace(db_path=Path("p.db"))
-    engine.context = SimpleNamespace(ai_name="Mossling", user_name="Lena")
+    engine.context = SimpleNamespace(ai_name="Wren", user_name="Robin")
     engine._enrichment_idle_seconds = 60
     engine._last_activity = 0
     engine._tier2_status = None
@@ -741,7 +741,7 @@ def test_notes_never_keep_a_quoted_secret() -> None:
     kept = [
         'We talked about the code "KittenClaw" project.',
         'I pin her wrists and whisper "mine".',
-        'Lena said "I love you" and later changed her password.',
+        'Robin said "I love you" and later changed her password.',
     ]
     for text in kept:
         assert clean_note(text) == text, clean_note(text)

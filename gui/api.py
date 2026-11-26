@@ -34,6 +34,7 @@ from core.archive_enrichment import (
     recover_interrupted_enrichment_jobs,
     resume_enrichment_job,
 )
+from core.archive_pricing import openrouter_snapshot, priced_estimate
 from core.archive_overview import (
     apply_tier2_draft,
     archive_enrichment_estimate,
@@ -868,9 +869,41 @@ class PulseAPI:
         except (ValueError, OSError, sqlite3.Error) as e:
             return {"ok": False, "error": str(e)}
 
+    @property
+    def _price_cache_path(self) -> Path:
+        return self.root / "gui_data" / "price_cache.json"
+
+    def _with_pricing(self, result: dict, refresh: bool) -> dict:
+        """Add the cost range. Pricing never sends archive text and never breaks a preview."""
+        if result.get("ok") and result.get("preview"):
+            try:
+                result["preview"] = priced_estimate(
+                    result["preview"], cache_path=self._price_cache_path, refresh=refresh)
+            except Exception as e:  # a price problem must not hide the token estimate
+                result["preview"]["pricing"] = {"status": "unavailable", "costs": {},
+                                                "detail": f"Couldn't price this: {e}"}
+        return result
+
+    def refresh_archive_enrichment_prices(self) -> dict:
+        """Re-check OpenRouter's public price list (sends no archive text)."""
+        snapshot = openrouter_snapshot(self._price_cache_path, refresh=True)
+        return {"ok": not snapshot["error"], "checked_at": snapshot["checked_at"],
+                "models": len(snapshot["models"]), "error": snapshot["error"]}
+
     def preview_archive_enrichment(self, persona: str, draft: dict | None = None,
-                                   pilot_conversations: int | None = None) -> dict:
-        """Read-only estimate for draft settings: no config write, no job, no model call."""
+                                   pilot_conversations: int | None = None,
+                                   refresh_prices: bool = False) -> dict:
+        """Read-only estimate for draft settings: no config write, no job, no model call.
+
+        Adds a cost range from the price snapshot (OpenRouter's public list;
+        local is free; other providers say "price unavailable").
+        """
+        return self._with_pricing(
+            self._preview_archive_enrichment(persona, draft, pilot_conversations),
+            bool(refresh_prices))
+
+    def _preview_archive_enrichment(self, persona: str, draft: dict | None,
+                                    pilot_conversations: int | None) -> dict:
         validation = self._enrichment_persona(persona)
         if not validation["ok"]:
             return validation
