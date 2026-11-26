@@ -62,7 +62,7 @@ from core.embeddings import embedding_to_blob
 logger = logging.getLogger(__name__)
 
 TIER2_PLANNER_VERSION = "summary-chunks-v1"
-TIER2_PROMPT_VERSION = "archive-notes-v4"
+TIER2_PROMPT_VERSION = "archive-notes-v5"  # v5: never copy passwords/keys
 TIER2_CHUNK_TOKEN_BUDGET = 3000
 CHUNK_SUMMARY_TYPE = "chunk_summary"
 ROLLUP_SUMMARY_TYPE = "rollup_summary"
@@ -378,7 +378,9 @@ def _style_rules(ai_name: str, user_name: str) -> str:
         "in the text. If a stretch is intimate or explicit, say so in a few "
         "plain words without details. Do not mention part numbers, the title, "
         "the excerpt, or that this is a note; just describe what happened. "
-        "Write the note and nothing else."
+        "Never copy a password, PIN, API key, token, code or account number "
+        "into the note, even when the text spells one out: write \"a password\" "
+        "or \"a key\" instead. Write the note and nothing else."
     )
 
 
@@ -398,7 +400,10 @@ def chunk_note_prompt(title: str, part: int, parts: int, transcript: str,
 def _perspective_reminder(ai_name: str) -> str:
     # Models drift into narrating the companion in the third person; the last
     # line they read is the strongest anchor.
-    return f"Remember: this is {ai_name}'s own memory. Write \"I\" for {ai_name}, never the name."
+    # The same goes for secrets: from the system prompt alone, a 12B local model
+    # still copied a password into 1 of 20 notes (2026-11-26).
+    return (f"Remember: this is {ai_name}'s own memory. Write \"I\" for {ai_name}, never "
+            "the name. Never write out a password, PIN, key or code itself.")
 
 
 def rollup_note_prompt(title: str, notes: list[str], ai_name: str,
@@ -416,12 +421,29 @@ def rollup_note_prompt(title: str, notes: list[str], ai_name: str,
     ]
 
 
+# A quoted value shortly after a secret-like word: 'the password "nova"',
+# 'a PIN, which she said is "4821"'. Narrow on purpose: "code" and "key" alone
+# are left alone because notes quote project names ('the code "KittenClaw"'),
+# and PIN only matches in capitals ('I pin her wrists and say "mine"').
+_SECRET_QUOTE = re.compile(
+    r"(\b(?:(?i:password|passcode|passphrase|api[ -]?key|secret|token)s?|PINs?)\b"
+    r"[^\"“”\n]{0,40}?)[\"“]([^\"“”\n]{1,64})[\"”]"
+)
+
+
+def scrub_secrets(text: str) -> str:
+    """Replace a quoted secret value after a secret-like word with [left out]."""
+    return _SECRET_QUOTE.sub(lambda m: f"{m.group(1)}[left out]", text)
+
+
 def clean_note(text: str) -> str:
     """Strip reasoning blocks and wrapper chatter; bound the stored note."""
     text = re.sub(r"<think>.*?</think>", "", str(text or ""), flags=re.DOTALL)
     text = re.sub(r"^\s*(here(?:'s| is) (?:the|an|your) (?:archive )?note[^\n]*\n)", "",
                   text, flags=re.IGNORECASE)
     text = text.strip().strip("`").strip()
+    # The prompt asks for no secrets; this catches the ones a model copies anyway.
+    text = scrub_secrets(text)
     return text[:NOTE_CHAR_CAP].strip()
 
 

@@ -589,8 +589,32 @@ def test_partly_failed_renewal_keeps_the_complete_old_generation() -> None:
         assert by_session["s-comet"] == {(CHUNK_SUMMARY_TYPE, "bigger-local")}
 
 
+def test_notes_never_keep_a_quoted_secret() -> None:
+    # Real gemma-4-12B outputs from the 2026-11-26 local dogfood, plus near misses.
+    leaked = [
+        'a Chrome extension using the password "nova" to shield our chats',
+        'hide our chats behind a password, which she revealed is "nova". She',
+        'using a password ("nova") to hide our chats',
+        "her PIN is “4821” and",
+        'Password: "hunter2"',
+        'set the api key "sk-or-123" in .env',
+    ]
+    for text in leaked:
+        cleaned = clean_note(text)
+        assert "[left out]" in cleaned, cleaned
+        assert not any(s in cleaned for s in ("nova", "4821", "hunter2", "sk-or-123")), cleaned
+    kept = [
+        'We talked about the code "KittenClaw" project.',
+        'I pin her wrists and whisper "mine".',
+        'Lena said "I love you" and later changed her password.',
+    ]
+    for text in kept:
+        assert clean_note(text) == text, clean_note(text)
+
+
 if __name__ == "__main__":
     test_settings_and_gates()
+    test_notes_never_keep_a_quoted_secret()
     test_full_run_writes_signed_notes_and_rollups()
     test_unreachable_summarizer_waits_without_spending_attempts()
     test_bad_output_retries_then_completes_with_errors()
