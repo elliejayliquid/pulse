@@ -65,7 +65,7 @@ TIER2_PLANNER_VERSION = "summary-chunks-v1"
 # Which order conversations are worked in. Part of the job id (not the chunk
 # ids), so changing it replans without orphaning chunk rows.
 TIER2_ORDER_VERSION = "balanced-v1"
-TIER2_PROMPT_VERSION = "archive-notes-v5"  # v5: never copy passwords/keys
+TIER2_PROMPT_VERSION = "archive-notes-v6"  # v6: intimacy as part of life, no meta-commentary
 TIER2_CHUNK_TOKEN_BUDGET = 3000
 CHUNK_SUMMARY_TYPE = "chunk_summary"
 ROLLUP_SUMMARY_TYPE = "rollup_summary"
@@ -374,13 +374,19 @@ def _style_rules(ai_name: str, user_name: str) -> str:
         "what was talked about, what was shared, decided or planned, and "
         "concrete details worth remembering (names, places, projects, dates, "
         "numbers). If a line clearly mattered, you may quote at most two short "
-        "exact phrases in quotation marks. Finish with one line: \"Tone: \" "
-        "followed by a few words.\n\n"
+        "exact phrases in quotation marks. End with a separate last line: "
+        "\"Tone: \" followed by a few words.\n\n"
         "Do not continue the conversation or speak to anyone. No pet names, no "
-        "roleplay, no stage directions, no emoji, and no feelings that are not "
-        "in the text. If a stretch is intimate or explicit, say so in a few "
-        "plain words without details. Do not mention part numbers, the title, "
-        "the excerpt, or that this is a note; just describe what happened. "
+        "roleplay, no stage directions, no emoji, and no feelings, motives or "
+        "choices that the text does not show.\n\n"
+        "Intimacy is part of the relationship: record it plainly, like any other "
+        "moment. Say that it happened, the mood and the dynamic between them, "
+        "anything asked for, promised or agreed, and how it ended. Leave out "
+        "graphic acts and anatomy.\n\n"
+        f"The \"I\" in the note is {ai_name} in the conversation, never the writer "
+        "of the note. Never comment on the note itself: what it leaves out, how "
+        "it is worded, or what is not recorded. Do not mention part numbers, the "
+        "title, or the excerpt; just describe what happened.\n\n"
         "Never copy a password, PIN, API key, token, code or account number "
         "into the note, even when the text spells one out: write \"a password\" "
         "or \"a key\" instead. Write the note and nothing else."
@@ -405,8 +411,11 @@ def _perspective_reminder(ai_name: str) -> str:
     # line they read is the strongest anchor.
     # The same goes for secrets: from the system prompt alone, a 12B local model
     # still copied a password into 1 of 20 notes (2026-11-26).
+    # Same for meta-commentary: "which I won't detail here" turned the writer's
+    # restraint into the companion's own past behaviour (Haiku, 11 of 61 notes).
     return (f"Remember: this is {ai_name}'s own memory. Write \"I\" for {ai_name}, never "
-            "the name. Never write out a password, PIN, key or code itself.")
+            "the name, and never comment on the note itself. Never write out a "
+            "password, PIN, key or code itself.")
 
 
 def rollup_note_prompt(title: str, notes: list[str], ai_name: str,
@@ -416,9 +425,11 @@ def rollup_note_prompt(title: str, notes: list[str], ai_name: str,
         {"role": "system", "content": _style_rules(ai_name, user_name)},
         {"role": "user", "content": (
             f"These are notes on consecutive parts of the conversation \"{title}\", "
-            "in order. Write one note for this whole stretch in 4-8 sentences plus "
-            "the Tone line: keep the arc, the turning points, and the details "
-            f"most worth remembering.\n\n{joined}\n\n"
+            "in order. Write one note for this whole stretch in 4-8 sentences "
+            "(about 900 characters at most) plus the Tone line: keep the arc, the "
+            "turning points, and what mattered between them. The part notes stay "
+            "searchable, so leave fine technical details to them."
+            f"\n\n{joined}\n\n"
             + _perspective_reminder(ai_name)
         )},
     ]
