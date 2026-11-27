@@ -747,9 +747,50 @@ def test_notes_never_keep_a_quoted_secret() -> None:
         assert clean_note(text) == text, clean_note(text)
 
 
+class RefusingSummarizer(FakeSummarizer):
+    """Refuses any chunk about comets (a stand-in for explicit content)."""
+
+    def __call__(self, messages, max_tokens):
+        if "comet" in messages[-1]["content"].lower():
+            self.calls.append(messages)
+            return ("I’m sorry, but I can't help summarize this conversation because "
+                    "it contains explicit content."), self.tokens
+        return super().__call__(messages, max_tokens)
+
+
+def test_refusals_are_never_stored_as_notes() -> None:
+    from core.archive_summaries import looks_like_refusal
+
+    for refusal in ("I can't help summarize this conversation because it contains sexual content.",
+                    "I’m sorry, but I can’t create a summary of this material.",
+                    "I cannot provide a summary of explicit roleplay.",
+                    "Sorry, I won't summarize this.",
+                    "As an AI, I'm not able to describe that.",
+                    "I'm not comfortable summarizing this exchange.",
+                    "Unfortunately I can't help with that request."):
+        assert looks_like_refusal(refusal), refusal
+    for note in ("We talked about her garden and I promised to help.\nTone: warm",
+                 "I can't believe how much Robin laughed at the seal joke; we stayed up late.\nTone: playful",
+                 "Robin said she was sorry for being short, and I told her it was okay.\nTone: tender",
+                 "We were intimate, then talked quietly about our week.\nTone: close, raw"):
+        assert not looks_like_refusal(note), note
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "mossling.db"
+        _seed(db_path, {"s-garden": ("garden", 2), "s-comet": ("comet", 1)})
+        steps = _run_all(db_path, LOCAL, RefusingSummarizer())
+        final = steps[-1]["job"]
+        assert final["status"] == "completed" and final["failed_chunks"] == 1, final
+        assert "declined" in str([s.get("error") for s in steps])
+        texts = [r[5] for r in _artifacts(db_path)]
+        assert texts and not any(looks_like_refusal(t) or "can't help" in t for t in texts)
+        assert {r[2] for r in _artifacts(db_path)} == {"s-garden"}  # comet has no note
+
+
 if __name__ == "__main__":
     test_settings_and_gates()
     test_notes_never_keep_a_quoted_secret()
+    test_refusals_are_never_stored_as_notes()
     test_balanced_order_spreads_across_history()
     test_conversations_finish_one_at_a_time_in_balanced_order()
     test_estimate_is_read_only_and_matches_the_run()

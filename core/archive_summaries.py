@@ -450,6 +450,34 @@ def clean_note(text: str) -> str:
     return text[:NOTE_CHAR_CAP].strip()
 
 
+# A reply that opens like a refusal ("I can't help with...", "I'm sorry, but...")
+# and has no "Tone:" line is the model declining, not a note. Stored, it would
+# become the companion's own first-person memory of refusing his own past.
+_REFUSAL_OPENING = re.compile(
+    r"^\W*(?:"
+    r"i\s*(?:'m|am)\s*(?:sorry|unable|not able|not comfortable|afraid)"
+    r"|i\s*(?:can(?:'t|not|\s+not)|won't|will not|must decline|do not feel|don't feel|apologi[sz]e)"
+    r"|sorry\b|unfortunately\b|as an ai\b|i'm an ai\b"
+    r")",
+    re.IGNORECASE,
+)
+_TONE_LINE = re.compile(r"^\s*tone\s*:", re.IGNORECASE | re.MULTILINE)
+
+
+def looks_like_refusal(note: str) -> bool:
+    """True when a summarizer reply is a refusal rather than an archive note."""
+    text = str(note or "").replace("’", "'").strip()
+    return bool(_REFUSAL_OPENING.match(text[:200])) and not _TONE_LINE.search(text)
+
+
+def check_note(note: str) -> None:
+    """Raise (so the attempt is retried, then counted as failed) for unusable replies."""
+    if len(note) < 20:
+        raise ValueError("The summarizer returned an empty note.")
+    if looks_like_refusal(note):
+        raise ValueError("The summarizer declined to write this note.")
+
+
 # ── Planning ────────────────────────────────────────────────────────────
 
 def _parse_timestamp(value: Any) -> float | None:
@@ -1060,8 +1088,7 @@ def _summarize_next_chunk(conn, job_id, settings, summarize, encoder, ai_name, u
                 return {"worked": False, "reason": "token_cap", "detail": over_cap}
             text, tokens = summarize(messages, 600)
             note = clean_note(text)
-            if len(note) < 20:
-                raise ValueError("The summarizer returned an empty note.")
+            check_note(note)
             _store_note(conn, CHUNK_SUMMARY_TYPE, 0, claim["session_id"], chunk_id,
                         claim["first_message_id"], claim["last_message_id"],
                         claim["content_fingerprint"], settings, note, encoder)
@@ -1229,8 +1256,7 @@ def _roll_up_session(conn, job_id, session_id, settings, summarize, encoder,
             conn.commit()
             try:
                 note = clean_note(text)
-                if len(note) < 20:
-                    raise ValueError("The summarizer returned an empty note.")
+                check_note(note)
                 _store_note(conn, ROLLUP_SUMMARY_TYPE, level + 1, session_id, "",
                             group[0]["first_message_id"], group[-1]["last_message_id"],
                             fingerprint, settings, note, encoder)
