@@ -110,20 +110,31 @@ def strip_think_tags(text: str) -> str:
     return cleaned.strip()
 
 
-def empty_reply_nudge(autonomous: bool = False, truncated: bool = False) -> str:
-    """Build the one-shot nudge sent when a tool-calling turn ends with no text.
+def empty_reply_nudge(autonomous: bool = False, truncated: bool = False,
+                      after_tools: bool = True) -> str:
+    """Build the one-shot nudge sent when a turn ends with no text.
 
     ``autonomous`` turns (heartbeats, scheduled tasks) have no user message to
     answer, so they're asked for their usual JSON decision instead — telling a
     heartbeat to "reply to the user" pushes it into notifying as plain text.
     ``truncated`` means the output budget ran out (usually all spent thinking),
     so the model is told to think briefly rather than retry the same plan.
+    ``after_tools`` False is a plain empty turn: some reasoning models (Kimi
+    K2.6 on some OpenRouter hosts, 2026-11-27) put the whole answer in the
+    reasoning channel and leave the reply empty.
     """
     parts = ["[SYSTEM:"]
     if truncated:
         parts.append(
             "Your last turn ran out of output space before you wrote anything — "
             "it was all spent thinking. Keep your thinking short this time."
+        )
+    elif not after_tools and autonomous:
+        parts.append("Your last turn ended without a decision.")
+    elif not after_tools:
+        parts.append(
+            "Your last turn ended without any reply — whatever you meant to say "
+            "stayed in your thinking and never reached them."
         )
     elif autonomous:
         parts.append("You used tools but ended your turn without a decision.")
@@ -785,22 +796,23 @@ class LLMClient:
                     # A turn that used tools but ended with no reply means housekeeping
                     # silently replaced responding to the user (common on cold wake-ups),
                     # and a truncated one means the budget went to thinking.
+                    # A plain empty turn is nudged too: some reasoning models put the
+                    # whole answer in the reasoning channel (Kimi K2.6, 2026-11-27).
                     # Nudge once to actually reply instead of dropping the message.
                     truncated = finish == "length"
                     if (
                         not cleaned
-                        and (tools_used or truncated)
                         and not empty_nudged
                         and round_num + 1 < effective_max
                     ):
                         empty_nudged = True
                         logger.info(
-                            f"Empty final response ({'truncated' if truncated else 'after tool work'})"
+                            f"Empty final response ({'truncated' if truncated else 'after tool work' if tools_used else 'no reply at all'})"
                             " — nudging model to reply."
                         )
                         msgs.append({
                             "role": "user",
-                            "content": empty_reply_nudge(autonomous, truncated),
+                            "content": empty_reply_nudge(autonomous, truncated, after_tools=bool(tools_used)),
                         })
                         continue
                     return (cleaned if cleaned else None), tools_used

@@ -847,22 +847,23 @@ class AnthropicClient:
                     # A turn that used tools but ended with no reply means housekeeping
                     # silently replaced responding to the user (common on cold wake-ups),
                     # and a truncated one means the budget went to thinking.
+                    # A plain empty turn is nudged too: some reasoning models put the
+                    # whole answer in the reasoning channel (Kimi K2.6, 2026-11-27).
                     # Nudge once to actually reply instead of dropping the message.
                     truncated = stop == "max_tokens"
                     if (
                         not cleaned
-                        and (tools_used or truncated)
                         and not empty_nudged
                         and round_num + 1 < effective_max
                     ):
                         empty_nudged = True
                         logger.info(
-                            f"Empty final response ({'truncated' if truncated else 'after tool work'})"
+                            f"Empty final response ({'truncated' if truncated else 'after tool work' if tools_used else 'no reply at all'})"
                             " — nudging model to reply."
                         )
                         anthropic_msgs.append({
                             "role": "user",
-                            "content": empty_reply_nudge(autonomous, truncated),
+                            "content": empty_reply_nudge(autonomous, truncated, after_tools=bool(tools_used)),
                         })
                         continue
                     return (cleaned if cleaned else None), tools_used
