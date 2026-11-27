@@ -4773,3 +4773,251 @@ textarea {
   max-height: 260px;
   margin-top: 6px;
 }
+
+/* ── Archive Enrichment (Tier 2 archive notes) ───────────────────────────
+   Import Preview shows two lanes (semantic passages, archive notes); the
+   notes lane opens this window. Stable layout: every section is always
+   rendered; fields that don't apply to the chosen mode are dimmed, never
+   removed, so nothing resizes while editing. */
+.import-notes-lane {
+  grid-template-columns: auto minmax(0, 1fr) auto auto auto;
+}
+
+.import-progress > .import-notes-model {
+  text-transform: none;  /* model ids keep their case */
+  letter-spacing: 0;
+}
+
+.import-notes-model {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-tertiary);
+  font: 500 10px/1 var(--mono);
+  white-space: nowrap;
+}
+
+.import-notes-lane .modal-btn {
+  min-height: 26px;
+  padding: 4px 9px;
+  font-size: 10px;
+}
+
+.enrichment-card {
+  width: min(780px, calc(100vw - 48px));
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  background: var(--surface-raised);
+}
+
+.enrichment-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  margin: 0 -6px;
+  padding: 0 6px;
+}
+
+.enrichment-section {
+  padding: 12px 0 14px;
+  border-top: 1px solid var(--border);
+}
+
+.enrichment-section:first-child {
+  border-top: 0;
+  padding-top: 2px;
+}
+
+.enrichment-section h3 {
+  margin: 0 0 10px;
+  color: var(--text-secondary);
+  font: 700 10px/1.2 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.enrichment-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.enrichment-stats.four {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.enrichment-stats > div {
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.enrichment-stats span {
+  display: block;
+  color: var(--text-tertiary);
+  font: 700 9px/1.2 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.enrichment-stats strong {
+  display: block;
+  margin-top: 5px;
+  overflow: hidden;
+  color: var(--text-primary);
+  font: 600 12px/1.35 var(--body);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.enrichment-line {
+  min-height: 1.4em;
+  margin: 8px 0 0;
+  color: var(--text-tertiary);
+  font: 500 11px/1.45 var(--body);
+}
+
+.enrichment-gate,
+.enrichment-attention {
+  color: var(--text-secondary);
+}
+
+.enrichment-modes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.enrichment-mode {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  cursor: pointer;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.enrichment-mode:has(input:checked) {
+  border-color: var(--accent-line);
+  background: var(--accent-dim);
+}
+
+.enrichment-mode input,
+.enrichment-allowance input[type="radio"] {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+}
+
+.enrichment-mode strong {
+  display: block;
+  color: var(--text-primary);
+  font: 600 12px/1.3 var(--body);
+}
+
+.enrichment-mode small {
+  display: block;
+  margin-top: 3px;
+  color: var(--text-tertiary);
+  font: 500 10px/1.35 var(--body);
+}
+
+.enrichment-field {
+  display: block;
+  margin-top: 10px;
+}
+
+.enrichment-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin-top: 4px;
+}
+
+.enrichment-group {
+  min-width: 0;
+  transition: opacity 120ms ease;
+}
+
+.enrichment-group.inactive {
+  opacity: 0.38;
+}
+
+.enrichment-consent {
+  height: auto;
+  margin-top: 12px;
+  line-height: 1.4;
+}
+
+.enrichment-consent.inactive {
+  opacity: 0.38;
+}
+
+.enrichment-allowance {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin-top: 10px;
+}
+
+.enrichment-allowance .check-label-inline {
+  height: auto;
+}
+
+.enrichment-allowance input[type="number"] {
+  width: 140px;
+  margin: 0;
+}
+
+.enrichment-allowance.inactive {
+  opacity: 0.38;
+}
+
+.enrichment-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.enrichment-link:disabled {
+  color: var(--text-tertiary);
+  cursor: default;
+}
+
+@media (max-width: 720px) {
+  .enrichment-modes,
+  .enrichment-columns,
+  .enrichment-stats,
+  .enrichment-stats.four {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* The API consent text is the longest notice (three lines with a long model
+   name); reserve that height from open so switching modes or typing a model
+   never moves the form. Text stays vertically centred in the pill. */
+#enrichmentNotice {
+  min-height: 80px;
+}
+
+.enrichment-card input:disabled {
+  opacity: 0.5;
+  cursor: default;
+}

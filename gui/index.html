@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Pulse Engine</title>
-  <link rel="stylesheet" href="style.css?v=20261112b">
+  <link rel="stylesheet" href="style.css?v=20261126d">
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
@@ -661,7 +661,7 @@
       <p class="import-privacy-copy">Everything stays on this computer. Nothing is sent anywhere unless you later choose an enrichment provider.</p>
       <div id="importNotice" class="notice-pill">Choose a Claude, ChatGPT, Grok, OpenRouter, or Markdown export. Preview is read-only.</div>
       <div id="importProgress" class="import-progress">
-        <strong>Background enrichment</strong>
+        <strong title="Tier 1: local MiniLM passages for meaning-based search. Always local and free.">Semantic search preparation</strong>
         <div class="import-progress-track"><span id="importProgressFill"></span></div>
         <span id="importProgressText">Not started</span>
       </div>
@@ -672,6 +672,13 @@
           <button id="importEnrichmentPauseBtn" class="modal-btn ghost hidden" type="button">Pause</button>
           <button id="importEnrichmentResumeBtn" class="modal-btn ghost hidden" type="button">Queue for later</button>
         </div>
+      </div>
+      <div id="importNotesLane" class="import-progress import-notes-lane">
+        <strong title="Tier 2: an LLM writes short archive notes in the companion's voice. Optional; off by default.">Archive notes</strong>
+        <div class="import-progress-track"><span id="importNotesFill"></span></div>
+        <span id="importNotesText">Checking</span>
+        <span id="importNotesModel" class="import-notes-model"></span>
+        <button id="importNotesConfigureBtn" class="modal-btn ghost" type="button" title="Choose how archive notes are written, see the estimate, and pause or resume.">Configure</button>
       </div>
       <div id="importSummary" class="import-summary hidden"></div>
       <div id="importBody" class="import-preview-body">
@@ -697,6 +704,107 @@
         <button id="importArchiveCancelBtn" class="modal-btn ghost hidden" type="button">Back to review</button>
         <button id="importDeleteStagedBtn" class="modal-btn ghost" type="button" title="Remove the saved review copy. The export file and searchable history are not touched." disabled>Delete review</button>
         <button id="importCloseBtn" class="modal-btn ghost" type="button">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="enrichmentDialog" class="modal-overlay hidden">
+    <div class="modal-card enrichment-card">
+      <div class="lantern-modal-head">
+        <div>
+          <h2 class="modal-title">Archive Enrichment</h2>
+          <p id="enrichmentSubtitle" class="modal-body">Searchable history and archive notes.</p>
+        </div>
+        <span id="enrichmentSourcePill" class="lantern-state-pill">Checking</span>
+      </div>
+      <div id="enrichmentNotice" class="notice-pill">Reading the archive...</div>
+      <div class="enrichment-body">
+        <section class="enrichment-section">
+          <h3>Current coverage</h3>
+          <div class="enrichment-stats">
+            <div><span>Keyword search</span><strong id="enrCovKeyword">-</strong></div>
+            <div><span>Semantic passages</span><strong id="enrCovPassages">-</strong></div>
+            <div><span>Archive notes</span><strong id="enrCovNotes">-</strong></div>
+          </div>
+          <p id="enrCovDetail" class="enrichment-line">&nbsp;</p>
+        </section>
+
+        <section class="enrichment-section">
+          <h3>How notes are written</h3>
+          <div class="enrichment-modes" role="radiogroup" aria-label="Archive notes mode">
+            <label class="enrichment-mode"><input type="radio" name="enrMode" value="off"><span><strong>Off</strong><small>Search only. No model reads the archive.</small></span></label>
+            <label class="enrichment-mode"><input type="radio" name="enrMode" value="local"><span><strong>Private local model</strong><small>This computer or your private network.</small></span></label>
+            <label class="enrichment-mode"><input type="radio" name="enrMode" value="api"><span><strong>API model</strong><small>Sends archive text to a provider you approve.</small></span></label>
+          </div>
+          <label class="enrichment-field">Model (signs every note)
+            <input id="enrModel" type="text" autocomplete="off" spellcheck="false" placeholder="gemma-4-12B-it-QAT">
+          </label>
+          <div class="enrichment-columns">
+            <div id="enrLocalGroup" class="enrichment-group">
+              <label class="enrichment-field">Local endpoint
+                <input id="enrLocalEndpoint" type="text" autocomplete="off" spellcheck="false" placeholder="Empty = this companion's own llama-server">
+              </label>
+              <p class="enrichment-line">Only localhost or private-network addresses. Archive text is not sent to an internet API.</p>
+            </div>
+            <div id="enrApiGroup" class="enrichment-group">
+              <label class="enrichment-field">Provider
+                <select id="enrProvider">
+                  <option value="openrouter">OpenRouter</option>
+                  <option value="openai">OpenAI</option>
+                  <option value="anthropic">Anthropic</option>
+                  <option value="custom">Custom server</option>
+                </select>
+              </label>
+              <label class="enrichment-field">Custom endpoint
+                <input id="enrCustomEndpoint" type="text" autocomplete="off" spellcheck="false" placeholder="https://llm.example.com/v1">
+              </label>
+              <label class="enrichment-field">API key env var
+                <input id="enrKeyEnv" type="text" autocomplete="off" spellcheck="false" placeholder="Provider default">
+              </label>
+              <p id="enrKeyStatus" class="enrichment-line">&nbsp;</p>
+            </div>
+          </div>
+          <label class="check-label-inline enrichment-consent">
+            <input id="enrConsent" type="checkbox">
+            <span id="enrConsentText">I approve sending archived chat text to the selected destination.</span>
+          </label>
+          <p id="enrGate" class="enrichment-line enrichment-gate">&nbsp;</p>
+        </section>
+
+        <section class="enrichment-section">
+          <h3>Allowance and estimate</h3>
+          <div class="enrichment-stats four">
+            <div><span>Archive</span><strong id="enrEstArchive">-</strong></div>
+            <div><span>Model calls</span><strong id="enrEstCalls">-</strong></div>
+            <div><span>Tokens</span><strong id="enrEstTokens">-</strong></div>
+            <div><span>Cost</span><strong id="enrEstCost">-</strong></div>
+          </div>
+          <p id="enrEstNote" class="enrichment-line">&nbsp;</p>
+          <div class="enrichment-allowance" role="radiogroup" aria-label="Token allowance">
+            <label class="check-label-inline"><input type="radio" name="enrAllowance" value="pilot"><span id="enrAllowPilot">Pilot</span></label>
+            <label class="check-label-inline"><input type="radio" name="enrAllowance" value="full"><span id="enrAllowFull">Full estimated run</span></label>
+            <label class="check-label-inline"><input type="radio" name="enrAllowance" value="custom"><span>Custom</span></label>
+            <input id="enrCustomCap" type="number" min="0" step="1000" inputmode="numeric" aria-label="Custom token allowance" placeholder="tokens">
+          </div>
+          <p class="enrichment-line">The allowance is cumulative for these settings: raising it later resumes, it is not per session. <button id="enrRefreshPrices" class="enrichment-link" type="button" title="Re-check OpenRouter's public price list. Sends no archive text.">Refresh prices</button></p>
+        </section>
+
+        <section class="enrichment-section">
+          <h3>Progress and attention</h3>
+          <div class="enrichment-stats four">
+            <div><span>Status</span><strong id="enrProgStatus">-</strong></div>
+            <div><span>Notes</span><strong id="enrProgNotes">-</strong></div>
+            <div><span>Tokens spent</span><strong id="enrProgTokens">-</strong></div>
+            <div><span>Updated</span><strong id="enrProgUpdated">-</strong></div>
+          </div>
+          <p id="enrProgDetail" class="enrichment-line enrichment-attention">&nbsp;</p>
+        </section>
+      </div>
+      <div class="modal-actions">
+        <button id="enrSaveBtn" class="modal-btn secondary" type="button" title="Save these settings. Saving never starts work.">Save settings</button>
+        <button id="enrPauseBtn" class="modal-btn ghost" type="button" disabled>Pause</button>
+        <button id="enrResumeBtn" class="modal-btn ghost" type="button" disabled>Resume</button>
+        <button id="enrCloseBtn" class="modal-btn ghost" type="button">Close</button>
       </div>
     </div>
   </div>

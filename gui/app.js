@@ -244,6 +244,84 @@ const fallbackApi = {
   async plan_import_enrichment() { return { ok: false, error: "Run through pywebview to plan enrichment." }; },
   async pause_import_enrichment() { return { ok: false, error: "Run through pywebview to pause enrichment." }; },
   async resume_import_enrichment() { return { ok: false, error: "Run through pywebview to resume enrichment." }; },
+  // Browser-fallback archive notes: a Wren-sized sample so the Enrichment
+  // window can be previewed outside pywebview. Nothing here touches disk.
+  _enrSettings: { mode: "off", provider: "", endpoint: "", model: "", api_key_env: "", consent: "", token_cap: 0 },
+  _enrPublic(s) {
+    const named = ["openrouter", "openai", "anthropic"].includes(s.provider);
+    let origin = "";
+    try { origin = s.endpoint ? new URL(s.endpoint).origin : ""; } catch (_) { origin = ""; }
+    const required = s.mode === "api" ? (named ? s.provider : origin) : "";
+    const keyEnv = s.mode === "api" ? (s.api_key_env || ({ openrouter: "OPENROUTER_API_KEY", openai: "OPENAI_API_KEY", anthropic: "ANTHROPIC_API_KEY" })[s.provider] || "") : "";
+    return {
+      ...s, api_key_env: keyEnv, key: s.mode !== "api" ? "not_needed" : (s.provider === "openrouter" ? "present" : "missing"),
+      required_consent: required, destination: s.mode === "api" ? required : origin,
+      generation_spec: `archive-notes-v5|${s.mode}|${s.provider}|${s.endpoint}|${s.model}`,
+    };
+  },
+  async get_archive_enrichment_overview() {
+    const settings = this._enrPublic(this._enrSettings);
+    const status = settings.mode === "off" ? "off" : "waiting";
+    return {
+      ok: true,
+      overview: {
+        source: "local-db", remote: false, remote_error: "", unsynced: [], running: false, settings,
+        archive: { conversations: 32, messages: 1044, first_date: "2025-09-26T15:34:27+00:00", last_date: "2026-07-19T00:00:21+00:00" },
+        tier1: { job_id: "enrich_demo", status: "completed", completed_chunks: 514, total_chunks: 514, failed_chunks: 0, progress_percent: 100, archive_changed: false },
+        tier2: {
+          status, job_id: "",
+          detail: status === "off" ? "Archive notes are off. Keyword and semantic search still work." : "Not started for these settings yet. Runs when the companion is idle.",
+          token_cap: settings.token_cap, model: settings.model, provider: settings.provider, destination: settings.destination,
+        },
+      },
+    };
+  },
+  async preview_archive_enrichment(_persona, draft) {
+    const s = { ...this._enrSettings, ...(draft || {}) };
+    const settings = this._enrPublic(s);
+    let gate = "";
+    if (s.mode === "local" && !s.model) gate = "Name the model that writes the notes.";
+    if (s.mode === "api") {
+      if (!s.model) gate = "Name the model that writes the notes.";
+      else if (s.consent !== settings.required_consent) gate = `API summaries need consent: set consent: "${settings.required_consent}".`;
+    }
+    const part = (conversations, chunks, rollups, low, high) => ({
+      conversations, chunks, rollups, calls: chunks + rollups, transcript_tokens: 0,
+      input_tokens_low: Math.round(low * 0.9), input_tokens_high: Math.round(high * 0.88),
+      output_tokens_low: Math.round(low * 0.1), output_tokens_high: Math.round(high * 0.12),
+      tokens_low: low, tokens_high: high, allowance: Math.round(high * 1.1) + 20000,
+    });
+    const estimate = s.mode === "off" ? null : {
+      has_archive: true, order: "balanced", margin: 0.1, max_call_reserve: 20000, generation_spec: settings.generation_spec,
+      total: part(32, 161, 29, 460128, 696384), remaining: part(32, 161, 29, 460128, 696384), pilot: part(5, 37, 8, 109750, 166700),
+    };
+    const rates = { "anthropic/claude-haiku-5.5": [0.1, 0.5], "anthropic/claude-sonnet-4.5": [3, 15] }[s.model];
+    const cost = (p) => (rates ? {
+      usd_low: (p.input_tokens_low * rates[0] + p.output_tokens_low * rates[1]) / 1e6,
+      usd_high: (p.input_tokens_high * rates[0] + p.output_tokens_high * rates[1]) / 1e6,
+    } : null);
+    let pricing = { status: "off", costs: {}, detail: "" };
+    if (s.mode === "local") pricing = { status: "free", costs: { pilot: { usd_low: 0, usd_high: 0 }, remaining: { usd_low: 0, usd_high: 0 } }, detail: "Runs on your own hardware: no API cost." };
+    if (s.mode === "api") {
+      pricing = s.provider === "openrouter" && rates
+        ? { status: "priced", checked_at: new Date().toISOString(), detail: "", costs: { pilot: cost(estimate.pilot), remaining: cost(estimate.remaining), total: cost(estimate.total) } }
+        : { status: "unavailable", costs: { pilot: null, remaining: null, total: null }, detail: s.provider === "openrouter" ? `OpenRouter doesn't list a fixed price for ${s.model || "this model"}.` : `Price unavailable for ${s.provider}: only token counts can be estimated.` };
+    }
+    return { ok: true, source: "local-db", preview: { settings, gate, estimate, pricing } };
+  },
+  async save_archive_enrichment_settings(_persona, draft) {
+    const next = { ...this._enrSettings, ...(draft || {}) };
+    const settings = this._enrPublic(next);
+    if (next.mode === "api" && next.consent !== settings.required_consent) {
+      return { ok: false, error: `Archive notes can't be saved yet: API summaries need consent: set consent: "${settings.required_consent}".` };
+    }
+    const changed = JSON.stringify(next) !== JSON.stringify(this._enrSettings);
+    this._enrSettings = next;
+    return { ok: true, changed, notice: changed ? "Saved. The new settings apply the next time this companion starts." : "No changes to save." };
+  },
+  async pause_tier2_enrichment() { return { ok: false, error: "Run through pywebview to pause archive notes." }; },
+  async resume_tier2_enrichment() { return { ok: false, error: "Run through pywebview to resume archive notes." }; },
+  async refresh_archive_enrichment_prices() { return { ok: true, checked_at: new Date().toISOString(), models: 0, error: "" }; },
   async get_import_archive_status() { return { ok: false, error: "Run through pywebview to inspect the archive." }; },
   async remove_import_archive_conversation() { return { ok: false, error: "Run through pywebview to correct the archive." }; },
   async list_reminders() { return { ok: false, error: "Run through pywebview to manage reminders." }; },
@@ -4245,10 +4323,12 @@ function openImportDialog(initialPath = "") {
   }
   stopImportEnrichmentPolling();
   state.importEnrichment = { job: null, loading: true, error: "" };
+  state.importNotesOverview = null;
   el("importDialog").classList.remove("hidden");
   document.body.classList.add("modal-open");
   renderImportPreview();
   void refreshImportEnrichmentStatus();
+  void refreshImportNotesLane();
   if (!initialPath && !state.importPreview.batch) {
     void resumeLatestStagedImport();
   } else {
@@ -5007,6 +5087,33 @@ function renderImportEnrichmentStatus() {
   const resumeBtn = el("importEnrichmentResumeBtn");
   if (!progressText || !progressFill || !detail || !planBtn || !pauseBtn || !resumeBtn) return;
 
+  // Box personas: the local Tier 1 routes refuse the PC backup copy, but the
+  // archive notes overview already brings Tier 1 progress live from the box.
+  // Show that read-only; the box plans and runs it on its own.
+  const boxOverview = state.importNotesOverview;
+  if (boxOverview?.remote) {
+    const tier1 = boxOverview.tier1;
+    const live = boxOverview.source === "remote-live";
+    pauseBtn.classList.add("hidden");
+    resumeBtn.classList.add("hidden");
+    planBtn.disabled = true;
+    planBtn.textContent = "Runs on the box";
+    planBtn.title = "This companion lives on the box, which prepares semantic search there.";
+    if (!tier1) {
+      progressText.textContent = "Not planned";
+      progressFill.style.width = "0%";
+      detail.textContent = "This companion lives on the box. Semantic search is prepared there once chats are added to history.";
+      return;
+    }
+    const labels = { paused: "Paused", queued: "Queued", running: "Running", pausing: "Pausing", completed: "Complete", failed: "Needs attention" };
+    progressText.textContent = `${labels[tier1.status] || tier1.status} / ${Number(tier1.completed_chunks || 0).toLocaleString()} of ${Number(tier1.total_chunks || 0).toLocaleString()}`;
+    progressFill.style.width = `${Math.max(0, Math.min(100, Number(tier1.progress_percent || 0)))}%`;
+    detail.textContent = (live ? "Live from the box (read-only here). " : "From the PC backup copy; the box didn't answer. ")
+      + `${Number(tier1.completed_chunks || 0).toLocaleString()} of ${Number(tier1.total_chunks || 0).toLocaleString()} passages prepared`
+      + (Number(tier1.failed_chunks) ? `, ${Number(tier1.failed_chunks).toLocaleString()} failed.` : ".");
+    return;
+  }
+
   pauseBtn.classList.add("hidden");
   resumeBtn.classList.add("hidden");
   planBtn.disabled = Boolean(enrichment.loading);
@@ -5069,6 +5176,623 @@ function renderImportEnrichmentStatus() {
   if (["paused", "failed"].includes(status) && !job.archive_changed) {
     resumeBtn.classList.remove("hidden");
   }
+}
+
+// ── Archive Enrichment window (Tier 2 archive notes) ─────────────────────
+// designs/conversation_import_continuity.md, "Enrichment settings window".
+// The compact "Archive notes" lane in Import Preview opens it. Edit-by-
+// default, dirty-aware Close, Save keeps it open, notice pill present from
+// open, and every section stays rendered (inactive fields dim, never vanish).
+
+const ENRICHMENT_PILOT_CONVERSATIONS = 5;
+const ENRICHMENT_PROVIDER_LABELS = {
+  openrouter: "OpenRouter",
+  openai: "OpenAI",
+  anthropic: "Anthropic",
+  custom: "a custom server",
+};
+
+let enrichmentBackdropPointerDown = false;
+
+function enrFmtInt(value) {
+  return Number(value || 0).toLocaleString();
+}
+
+function enrFmtTokens(value) {
+  const n = Number(value || 0);
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
+  if (n >= 10_000) return `${Math.round(n / 1000)}k`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+function enrFmtUsd(value) {
+  const n = Number(value || 0);
+  if (n === 0) return "$0";
+  if (n < 0.01) return "<$0.01";
+  return `$${n.toFixed(n < 10 ? 2 : 0)}`;
+}
+
+function enrFmtRange(low, high, fmt) {
+  const a = fmt(low);
+  const b = fmt(high);
+  return a === b ? a : `${a}–${b}`;
+}
+
+function enrFmtMonth(iso) {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleDateString(undefined, { month: "short", year: "numeric" });
+}
+
+function enrFmtAgo(iso) {
+  if (!iso) return "-";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "-";
+  const minutes = Math.round((Date.now() - date.getTime()) / 60000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `${hours} h ago`;
+  return date.toLocaleDateString(undefined, { day: "numeric", month: "short" });
+}
+
+function enrOrigin(url) {
+  try {
+    const parsed = new URL(String(url || "").trim());
+    if (!["http:", "https:"].includes(parsed.protocol)) return "";
+    return `${parsed.protocol}//${parsed.host}`.toLowerCase();
+  } catch (_) {
+    return "";
+  }
+}
+
+// One status vocabulary for the compact lane and the window.
+function enrichmentLaneLabel(tier2, mode) {
+  const status = String(tier2?.status || "");
+  const done = Number(tier2?.completed_chunks || 0) + Number(tier2?.completed_rollups || 0);
+  const total = Number(tier2?.total_chunks || 0) + Number(tier2?.total_rollups || 0);
+  const labels = {
+    off: "Off",
+    no_archive: "No history yet",
+    needs_setup: "Needs setup",
+    waiting: "Waiting",
+    summarizer_unavailable: mode === "local" ? "Waiting for local model" : "Waiting for provider",
+    summarizer_rejected: "Provider refused",
+    running: total ? `${enrFmtInt(done)} / ${enrFmtInt(total)} notes` : "Starting",
+    paused: "Paused",
+    token_cap: "Paused · allowance reached",
+    overbilled: "Stopped · check billing",
+    outdated: "Outdated",
+    complete: "Complete",
+    complete_with_errors: "Complete with errors",
+  };
+  return labels[status] || (status ? status.replace(/_/g, " ") : "Checking");
+}
+
+function enrichmentLanePercent(tier2) {
+  if (!tier2 || ["off", "no_archive", "needs_setup"].includes(tier2.status)) return 0;
+  if (!tier2.matches_settings) return 0;
+  return Math.max(0, Math.min(100, Number(tier2.progress_percent || 0)));
+}
+
+// ── Compact lane in Import Preview ──────────────────────────────────────
+
+async function refreshImportNotesLane() {
+  const text = el("importNotesText");
+  if (!text || !state.current || state.current.name === "__base__") return;
+  const persona = state.current.name;
+  const result = await api().get_archive_enrichment_overview(persona);
+  if (state.current?.name !== persona) return;
+  renderImportNotesLane(result?.ok ? result.overview : null, result?.error || "");
+}
+
+function renderImportNotesLane(overview, error = "") {
+  const text = el("importNotesText");
+  const fill = el("importNotesFill");
+  const model = el("importNotesModel");
+  if (!text || !fill || !model) return;
+  if (!overview) {
+    text.textContent = "Needs attention";
+    fill.style.width = "0%";
+    model.textContent = "";
+    text.title = error || "Could not read archive notes status.";
+    return;
+  }
+  const tier2 = overview.tier2 || {};
+  const settings = overview.settings || {};
+  text.textContent = enrichmentLaneLabel(tier2, settings.mode);
+  text.title = tier2.detail || "";
+  fill.style.width = `${enrichmentLanePercent(tier2)}%`;
+  model.textContent = settings.mode === "off" ? "" : (settings.model || "");
+  model.title = model.textContent ? `Notes are signed by ${model.textContent}` : "";
+  // The same overview carries live Tier 1 progress for box personas.
+  state.importNotesOverview = overview;
+  if (overview.remote) renderImportEnrichmentStatus();
+}
+
+// ── The window ───────────────────────────────────────────────────────────
+
+function enrichmentForm() {
+  const mode = document.querySelector('input[name="enrMode"]:checked')?.value || "off";
+  const allowance = document.querySelector('input[name="enrAllowance"]:checked')?.value || "pilot";
+  return {
+    mode,
+    model: el("enrModel").value.trim(),
+    localEndpoint: el("enrLocalEndpoint").value.trim(),
+    provider: el("enrProvider").value,
+    customEndpoint: el("enrCustomEndpoint").value.trim(),
+    keyEnv: el("enrKeyEnv").value.trim(),
+    consent: el("enrConsent").checked,
+    allowance,
+    customCap: el("enrCustomCap").value.trim(),
+  };
+}
+
+function enrichmentFormFromSettings(settings) {
+  const mode = ["off", "local", "api"].includes(settings?.mode) ? settings.mode : "off";
+  const provider = ["openrouter", "openai", "anthropic", "custom"].includes(settings?.provider)
+    ? settings.provider : "openrouter";
+  const cap = Number(settings?.token_cap || 0);
+  return {
+    mode,
+    model: settings?.model || "",
+    localEndpoint: mode === "local" ? (settings?.endpoint || "") : "",
+    provider,
+    customEndpoint: provider === "custom" ? (settings?.endpoint || "") : "",
+    keyEnv: provider === "custom" ? (settings?.api_key_env || "") : "",
+    consent: Boolean(settings?.consent) && settings.consent === settings.required_consent,
+    allowance: cap > 0 ? "custom" : "pilot",
+    customCap: cap > 0 ? String(cap) : "",
+  };
+}
+
+function applyEnrichmentForm(form) {
+  document.querySelectorAll('input[name="enrMode"]').forEach((node) => {
+    node.checked = node.value === form.mode;
+  });
+  document.querySelectorAll('input[name="enrAllowance"]').forEach((node) => {
+    node.checked = node.value === form.allowance;
+  });
+  el("enrModel").value = form.model;
+  el("enrLocalEndpoint").value = form.localEndpoint;
+  el("enrProvider").value = form.provider;
+  el("enrCustomEndpoint").value = form.customEndpoint;
+  el("enrKeyEnv").value = form.keyEnv;
+  el("enrConsent").checked = form.consent;
+  el("enrCustomCap").value = form.customCap;
+}
+
+function enrichmentIsDirty() {
+  const baseline = state.enrichment?.baseline;
+  if (!baseline || el("enrichmentDialog").classList.contains("hidden")) return false;
+  const form = enrichmentForm();
+  const keys = ["mode", "model"];
+  if (form.mode === "local" || baseline.mode === "local") keys.push("localEndpoint");
+  if (form.mode === "api" || baseline.mode === "api") {
+    keys.push("provider", "customEndpoint", "keyEnv", "consent", "allowance", "customCap");
+  }
+  return keys.some((key) => String(baseline[key]) !== String(form[key]));
+}
+
+function enrichmentDestination(form) {
+  if (form.provider === "custom") return enrOrigin(form.customEndpoint);
+  return form.provider;
+}
+
+function enrichmentDestinationLabel(form) {
+  if (form.provider === "custom") return enrOrigin(form.customEndpoint) || "a custom server";
+  return ENRICHMENT_PROVIDER_LABELS[form.provider] || form.provider;
+}
+
+// The settings the estimate and the save share (no consent, no allowance).
+function enrichmentDraftCore(form) {
+  if (form.mode === "off") return { mode: "off" };
+  if (form.mode === "local") return { mode: "local", endpoint: form.localEndpoint, model: form.model };
+  return {
+    mode: "api",
+    provider: form.provider,
+    model: form.model,
+    endpoint: form.provider === "custom" ? form.customEndpoint : "",
+    api_key_env: form.provider === "custom" ? form.keyEnv : "",
+  };
+}
+
+// For the estimate request: the approval is included, and a placeholder
+// allowance (the real one is chosen below and needs this estimate), so the
+// gate line names the actual blocker instead of always "consent".
+function enrichmentDraftForPreview(form) {
+  const core = enrichmentDraftCore(form);
+  if (form.mode !== "api") return core;
+  return { ...core, consent: form.consent ? enrichmentDestination(form) : "", token_cap: 1 };
+}
+
+function enrichmentSpentForDraft() {
+  const tier2 = state.enrichment?.overview?.tier2 || {};
+  const draftSpec = state.enrichment?.preview?.settings?.generation_spec || "";
+  return draftSpec && draftSpec === tier2.generation_spec ? Number(tier2.tokens_used || 0) : 0;
+}
+
+function enrichmentCapFromForm(form) {
+  const estimate = state.enrichment?.preview?.estimate;
+  const spent = enrichmentSpentForDraft();
+  if (form.allowance === "custom") return Math.max(0, Math.floor(Number(form.customCap) || 0));
+  if (!estimate) return null;
+  const part = form.allowance === "full" ? estimate.remaining : estimate.pilot;
+  return spent + Number(part?.allowance || 0);
+}
+
+function enrichmentSavePayload(form) {
+  // Off changes the mode only, so a deliberate setup survives being paused.
+  if (form.mode === "off") return { mode: "off" };
+  if (form.mode === "local") return { mode: "local", endpoint: form.localEndpoint, model: form.model };
+  const cap = enrichmentCapFromForm(form);
+  return {
+    ...enrichmentDraftCore(form),
+    consent: form.consent ? enrichmentDestination(form) : "",
+    token_cap: cap ?? 0,
+  };
+}
+
+function enrichmentModeNotice(form) {
+  if (form.mode === "api") {
+    const where = enrichmentDestinationLabel(form);
+    const model = form.model || "the chosen model";
+    return `Your archived chat text will be sent to ${where} so ${model} can write searchable archive notes. `
+      + "Pulse sends only the reviewed archive text needed for each note. Nothing is sent until you save, restart if needed, and resume.";
+  }
+  if (form.mode === "local") {
+    return "This endpoint resolves only to this computer or your private network. Archive text will not be sent to an internet API.";
+  }
+  return "Archive notes are off. Keyword and semantic search keep working.";
+}
+
+function setEnrichmentNotice(message) {
+  const node = el("enrichmentNotice");
+  if (node) node.textContent = message;
+}
+
+async function openEnrichmentDialog() {
+  if (!state.current || state.current.name === "__base__") {
+    setNotice("Choose a persona first.", "warning", NOTICE_WARNING_MS);
+    return;
+  }
+  stopEnrichmentPolling();
+  state.enrichment = {
+    persona: state.current.name, overview: null, preview: null, baseline: null,
+    previewSeq: 0, previewTimer: null, pollTimer: null, busy: false,
+  };
+  el("enrichmentSubtitle").textContent = `Searchable history and archive notes for ${state.current.display_name || state.current.name}.`;
+  el("enrichmentSourcePill").textContent = "Checking";
+  setEnrichmentNotice("Reading the archive...");
+  applyEnrichmentForm(enrichmentFormFromSettings({ mode: "off" }));
+  renderEnrichmentDialog();
+  el("enrichmentDialog").classList.remove("hidden");
+  document.body.classList.add("modal-open");
+  const ok = await reloadEnrichmentOverview({ rebaseline: true });
+  if (ok) setEnrichmentNotice(enrichmentModeNotice(enrichmentForm()));
+  scheduleEnrichmentPreview(0);
+}
+
+function hideEnrichmentDialog() {
+  stopEnrichmentPolling();
+  if (state.enrichment?.previewTimer) clearTimeout(state.enrichment.previewTimer);
+  el("enrichmentDialog").classList.add("hidden");
+  if (el("importDialog").classList.contains("hidden")) document.body.classList.remove("modal-open");
+  state.enrichment = null;
+  void refreshImportNotesLane();
+}
+
+async function closeEnrichmentDialog() {
+  if (enrichmentIsDirty()) {
+    const ok = await showConfirm(
+      "Discard unsaved archive notes settings?",
+      "You have unsaved changes in this window. Closing now will discard them.",
+      "Discard",
+      "secondary"
+    );
+    if (!ok) return;
+  }
+  hideEnrichmentDialog();
+}
+
+async function reloadEnrichmentOverview({ rebaseline = false } = {}) {
+  const enr = state.enrichment;
+  if (!enr) return false;
+  const result = await api().get_archive_enrichment_overview(enr.persona);
+  if (state.enrichment !== enr) return false;
+  if (!result?.ok) {
+    setEnrichmentNotice(result?.error || "Could not read the archive.");
+    renderEnrichmentDialog();
+    return false;
+  }
+  enr.overview = result.overview;
+  if (rebaseline) {
+    enr.baseline = enrichmentFormFromSettings(result.overview.settings || {});
+    applyEnrichmentForm(enr.baseline);
+  }
+  renderEnrichmentDialog();
+  scheduleEnrichmentPoll();
+  return true;
+}
+
+function scheduleEnrichmentPreview(delay = 350) {
+  const enr = state.enrichment;
+  if (!enr) return;
+  if (enr.previewTimer) clearTimeout(enr.previewTimer);
+  enr.previewTimer = setTimeout(() => {
+    enr.previewTimer = null;
+    void loadEnrichmentPreview();
+  }, delay);
+}
+
+async function loadEnrichmentPreview(refreshPrices = false) {
+  const enr = state.enrichment;
+  if (!enr) return;
+  const seq = ++enr.previewSeq;
+  const draft = enrichmentDraftForPreview(enrichmentForm());
+  const result = await api().preview_archive_enrichment(
+    enr.persona, draft, ENRICHMENT_PILOT_CONVERSATIONS, Boolean(refreshPrices)
+  );
+  if (state.enrichment !== enr || seq !== enr.previewSeq) return;  // a newer draft won
+  if (!result?.ok) {
+    enr.preview = null;
+    el("enrEstNote").textContent = result?.error || "Could not estimate.";
+  } else {
+    enr.preview = { ...result.preview, source: result.source, remote_error: result.remote_error || "" };
+  }
+  renderEnrichmentDialog();
+}
+
+function stopEnrichmentPolling() {
+  if (state.enrichment?.pollTimer) {
+    clearTimeout(state.enrichment.pollTimer);
+    state.enrichment.pollTimer = null;
+  }
+}
+
+function scheduleEnrichmentPoll() {
+  const enr = state.enrichment;
+  if (!enr) return;
+  stopEnrichmentPolling();
+  const tier2 = enr.overview?.tier2 || {};
+  const active = ["running", "waiting", "summarizer_unavailable"].includes(tier2.status)
+    || ["queued", "running", "pausing"].includes(tier2.job_status);
+  if (!active || enr.overview?.settings?.mode === "off") return;
+  const delay = enr.overview?.remote ? 15000 : 6000;
+  enr.pollTimer = setTimeout(() => {
+    enr.pollTimer = null;
+    void reloadEnrichmentOverview();
+  }, delay);
+}
+
+function enrSetText(id, text, title = "") {
+  const node = el(id);
+  if (!node) return;
+  node.textContent = text;
+  node.title = title || "";
+}
+
+function renderEnrichmentDialog() {
+  const enr = state.enrichment;
+  if (!enr) return;
+  const form = enrichmentForm();
+  const overview = enr.overview;
+  const preview = enr.preview;
+  const tier2 = overview?.tier2 || {};
+  const live = Boolean(overview) && (!overview.remote || overview.source === "remote-live");
+
+  // Header pill: where these numbers come from.
+  const sourceLabel = !overview ? "Checking"
+    : !overview.remote ? "This PC"
+      : overview.source === "remote-live" ? "Box · live" : "Box · last known";
+  enrSetText("enrichmentSourcePill", sourceLabel,
+    overview?.remote_error ? `The box didn't answer: ${overview.remote_error}` : "");
+
+  // 1. Coverage
+  const archive = overview?.archive || {};
+  const conversations = Number(archive.conversations || 0);
+  enrSetText("enrCovKeyword", !overview ? "-" : conversations ? "Ready" : "No history yet");
+  const tier1 = overview?.tier1;
+  enrSetText("enrCovPassages", !overview ? "-" : !tier1 ? "Not planned"
+    : `${enrFmtInt(tier1.completed_chunks)} / ${enrFmtInt(tier1.total_chunks)}`
+      + (Number(tier1.failed_chunks) ? ` · ${enrFmtInt(tier1.failed_chunks)} failed` : ""));
+  enrSetText("enrCovNotes", !overview ? "-" : enrichmentLaneLabel(tier2, overview.settings?.mode),
+    tier2.detail || "");
+  const covBits = [];
+  if (conversations) {
+    const range = [enrFmtMonth(archive.first_date), enrFmtMonth(archive.last_date)].filter(Boolean);
+    covBits.push(`${enrFmtInt(conversations)} conversations, ${enrFmtInt(archive.messages)} messages`
+      + (range.length ? ` (${range.join(" – ")})` : ""));
+  }
+  if (overview?.remote && overview.source !== "remote-live") {
+    covBits.push("The box didn't answer, so this is the PC backup copy.");
+  }
+  if ((overview?.unsynced || []).includes("config.yaml")) {
+    covBits.push("config.yaml on this PC differs from the box: Sync it, then restart, before new settings take effect.");
+  }
+  enrSetText("enrCovDetail", covBits.join(" · ") || " ");
+
+  // 2. How notes are written (dim, never remove)
+  const isOff = form.mode === "off";
+  const isLocal = form.mode === "local";
+  const isApi = form.mode === "api";
+  const isCustom = isApi && form.provider === "custom";
+  el("enrModel").disabled = isOff;
+  el("enrLocalGroup").classList.toggle("inactive", !isLocal);
+  el("enrLocalEndpoint").disabled = !isLocal;
+  el("enrApiGroup").classList.toggle("inactive", !isApi);
+  el("enrProvider").disabled = !isApi;
+  el("enrCustomEndpoint").disabled = !isCustom;
+  el("enrKeyEnv").disabled = !isCustom;
+  el("enrConsent").disabled = !isApi;
+  el("enrConsent").closest(".enrichment-consent").classList.toggle("inactive", !isApi);
+  enrSetText("enrConsentText", `I approve sending archived chat text to ${enrichmentDestinationLabel(form)}.`);
+  const keyInfo = preview?.settings || {};
+  enrSetText("enrKeyStatus", !isApi ? " "
+    : keyInfo.key === "present" ? `Key found: ${keyInfo.api_key_env}`
+      : keyInfo.key === "missing" ? `No key yet: add ${keyInfo.api_key_env} under API Keys.`
+        : " ");
+  let gate = " ";
+  if (!isOff && preview) {
+    if (isApi && !form.consent) gate = "Tick the approval above to save API settings.";
+    else if (preview.gate) gate = `Can't save yet: ${preview.gate}`;
+    else if (isApi && keyInfo.key === "missing") gate = "Settings can be saved; notes wait until the key is added.";
+    else gate = "Ready to save.";
+  }
+  enrSetText("enrGate", gate);
+
+  // 3. Allowance and estimate
+  const estimate = preview?.estimate;
+  const pricing = preview?.pricing || {};
+  const remaining = estimate?.remaining;
+  const pilot = estimate?.pilot;
+  enrSetText("enrEstArchive", estimate ? `${enrFmtInt(estimate.total?.conversations)} conversations` : "-");
+  enrSetText("enrEstCalls", !estimate ? "-" : isOff ? "None"
+    : `${enrFmtInt(remaining?.calls)} of ${enrFmtInt(estimate.total?.calls)}`,
+  estimate ? `${enrFmtInt(remaining?.chunks)} chunk notes and ${enrFmtInt(remaining?.rollups)} rollups still to write` : "");
+  enrSetText("enrEstTokens", !estimate || isOff ? (isOff ? "None" : "-")
+    : enrFmtRange(remaining?.tokens_low, remaining?.tokens_high, enrFmtTokens));
+  const remainingCost = pricing.costs?.remaining;
+  enrSetText("enrEstCost", isOff ? "None"
+    : pricing.status === "free" ? "Free (your hardware)"
+      : remainingCost ? enrFmtRange(remainingCost.usd_low, remainingCost.usd_high, enrFmtUsd)
+        : pricing.status === "unavailable" ? "Price unavailable" : "-",
+  pricing.detail || "");
+  let estNote = " ";
+  if (estimate && !isOff) {
+    const pilotCost = pricing.costs?.pilot;
+    const pilotBits = [`Pilot ≈ ${enrFmtInt(pilot?.conversations)} whole conversations (newest, oldest, then across the years)`,
+      `${enrFmtInt(pilot?.calls)} calls`, enrFmtRange(pilot?.tokens_low, pilot?.tokens_high, enrFmtTokens) + " tokens"];
+    if (pilotCost) pilotBits.push(enrFmtRange(pilotCost.usd_low, pilotCost.usd_high, enrFmtUsd));
+    estNote = pilotBits.join(" · ") + ".";
+    if (pricing.checked_at) estNote += ` Prices checked ${enrFmtAgo(pricing.checked_at)}.`;
+    if (pricing.status === "unavailable" && pricing.detail) estNote += ` ${pricing.detail}`;
+    if (preview.source === "remote-last-known") estNote += " Estimated from the PC backup copy.";
+  }
+  enrSetText("enrEstNote", estNote, pricing.note || "");
+  const allowanceRow = el("enrCustomCap").closest(".enrichment-allowance");
+  allowanceRow.classList.toggle("inactive", !isApi);
+  document.querySelectorAll('input[name="enrAllowance"]').forEach((node) => { node.disabled = !isApi; });
+  el("enrCustomCap").disabled = !isApi || form.allowance !== "custom";
+  const spent = enrichmentSpentForDraft();
+  enrSetText("enrAllowPilot", pilot?.allowance
+    ? `Pilot · ${enrFmtTokens(spent + Number(pilot.allowance))} tokens` : "Pilot");
+  enrSetText("enrAllowFull", remaining?.allowance
+    ? `Full estimated run · ${enrFmtTokens(spent + Number(remaining.allowance))} tokens` : "Full estimated run");
+  el("enrRefreshPrices").disabled = !(isApi && form.provider === "openrouter");
+
+  // 4. Progress and attention
+  const matches = Boolean(tier2.job_id) && tier2.matches_settings;
+  enrSetText("enrProgStatus", overview ? enrichmentLaneLabel(tier2, overview.settings?.mode) : "-");
+  enrSetText("enrProgNotes", matches
+    ? `${enrFmtInt(Number(tier2.completed_chunks) + Number(tier2.completed_rollups))} / `
+      + `${enrFmtInt(Number(tier2.total_chunks) + Number(tier2.total_rollups))}`
+      + (Number(tier2.failed_chunks) + Number(tier2.failed_rollups)
+        ? ` · ${enrFmtInt(Number(tier2.failed_chunks) + Number(tier2.failed_rollups))} failed` : "")
+    : "-");
+  const cap = Number(tier2.token_cap || 0);
+  enrSetText("enrProgTokens", matches
+    ? `${enrFmtTokens(tier2.tokens_used)}${cap ? ` / ${enrFmtTokens(cap)}` : ""}` : "-");
+  enrSetText("enrProgUpdated", matches ? enrFmtAgo(tier2.updated_at) : "-", tier2.updated_at || "");
+  enrSetText("enrProgDetail", tier2.detail || " ");
+
+  // Footer: fixed buttons, enabled only when they can act on a live job.
+  const jobStatus = String(tier2.job_status || "");
+  const canPause = live && matches && ["queued", "running"].includes(jobStatus);
+  const canResume = live && matches && jobStatus === "paused" && tier2.status !== "outdated";
+  el("enrPauseBtn").disabled = !canPause || enr.busy;
+  el("enrResumeBtn").disabled = !canResume || enr.busy;
+  const liveNote = overview?.remote && !live ? "Live controls need the box connection." : "";
+  el("enrPauseBtn").title = liveNote || "Pause after the current note.";
+  el("enrResumeBtn").title = liveNote || (tier2.status === "token_cap"
+    ? "Raise the allowance and save first, then resume."
+    : "Resume without repeating finished notes.");
+  el("enrSaveBtn").disabled = enr.busy;
+}
+
+async function saveEnrichmentSettings() {
+  const enr = state.enrichment;
+  if (!enr || enr.busy) return;
+  const form = enrichmentForm();
+  if (form.mode === "api" && form.allowance !== "custom" && !enr.preview?.estimate) {
+    setEnrichmentNotice("Wait for the estimate to finish, or enter a custom allowance.");
+    return;
+  }
+  enr.busy = true;
+  renderEnrichmentDialog();
+  const result = await api().save_archive_enrichment_settings(enr.persona, enrichmentSavePayload(form));
+  enr.busy = false;
+  if (state.enrichment !== enr) return;
+  if (!result?.ok) {
+    setEnrichmentNotice(result?.error || "Could not save archive notes settings.");
+    renderEnrichmentDialog();
+    return;
+  }
+  setEnrichmentNotice(result.notice || "Saved.");
+  await reloadEnrichmentOverview({ rebaseline: true });
+  scheduleEnrichmentPreview(0);
+}
+
+async function controlEnrichmentJob(action) {
+  const enr = state.enrichment;
+  const jobId = enr?.overview?.tier2?.job_id;
+  if (!enr || !jobId || enr.busy) return;
+  enr.busy = true;
+  renderEnrichmentDialog();
+  const call = action === "pause" ? api().pause_tier2_enrichment : api().resume_tier2_enrichment;
+  const result = await call.call(api(), enr.persona, jobId);
+  enr.busy = false;
+  if (state.enrichment !== enr) return;
+  if (!result?.ok) {
+    setEnrichmentNotice(result?.error || `Could not ${action} archive notes.`);
+  } else {
+    setEnrichmentNotice(action === "pause"
+      ? "Pausing archive notes after the current note."
+      : "Archive notes will continue when the companion is idle.");
+  }
+  await reloadEnrichmentOverview();
+}
+
+function onEnrichmentInput(event) {
+  if (!state.enrichment) return;
+  const id = event.target.id;
+  const name = event.target.name;
+  // A new destination needs a fresh approval: never carry consent over.
+  if (id === "enrProvider" || id === "enrCustomEndpoint") el("enrConsent").checked = false;
+  if (name === "enrMode" || id === "enrProvider" || id === "enrCustomEndpoint" || id === "enrModel") {
+    setEnrichmentNotice(enrichmentModeNotice(enrichmentForm()));
+  }
+  if (name === "enrAllowance" && event.target.value === "custom") {
+    setTimeout(() => el("enrCustomCap").focus(), 0);
+  }
+  if (["enrMode"].includes(name) || ["enrModel", "enrLocalEndpoint", "enrProvider",
+    "enrCustomEndpoint", "enrKeyEnv", "enrConsent"].includes(id)) {
+    scheduleEnrichmentPreview();
+  }
+  renderEnrichmentDialog();
+}
+
+function wireEnrichmentDialog() {
+  el("importNotesConfigureBtn").addEventListener("click", () => { void openEnrichmentDialog(); });
+  el("enrSaveBtn").addEventListener("click", () => { void saveEnrichmentSettings(); });
+  el("enrPauseBtn").addEventListener("click", () => { void controlEnrichmentJob("pause"); });
+  el("enrResumeBtn").addEventListener("click", () => { void controlEnrichmentJob("resume"); });
+  el("enrCloseBtn").addEventListener("click", () => { void closeEnrichmentDialog(); });
+  el("enrRefreshPrices").addEventListener("click", () => { void loadEnrichmentPreview(true); });
+  const card = el("enrichmentDialog").querySelector(".enrichment-card");
+  card.addEventListener("input", onEnrichmentInput);
+  card.addEventListener("change", onEnrichmentInput);
+  el("enrichmentDialog").addEventListener("pointerdown", (event) => {
+    enrichmentBackdropPointerDown = event.target === el("enrichmentDialog");
+  });
+  el("enrichmentDialog").addEventListener("click", (event) => {
+    if (enrichmentBackdropPointerDown && event.target === el("enrichmentDialog")) {
+      void closeEnrichmentDialog();
+    }
+    enrichmentBackdropPointerDown = false;
+  });
 }
 
 function renderImportPreview() {
@@ -6079,6 +6803,7 @@ function wireEvents() {
   el("importEnrichmentPlanBtn").addEventListener("click", () => { void planImportEnrichment(); });
   el("importEnrichmentPauseBtn").addEventListener("click", () => { void pauseImportEnrichment(); });
   el("importEnrichmentResumeBtn").addEventListener("click", () => { void resumeImportEnrichment(); });
+  wireEnrichmentDialog();
   el("importArchiveCancelBtn").addEventListener("click", cancelImportArchiveConfirmation);
   el("importDeleteStagedBtn").addEventListener("click", () => { void deleteStagedImport(); });
   el("importPicker").addEventListener("click", async () => {
