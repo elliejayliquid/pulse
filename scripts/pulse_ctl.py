@@ -13,7 +13,7 @@ GUI. Every command prints exactly one JSON object on stdout; exit code 0 means
     python scripts/pulse_ctl.py snapshot [<persona>]
     python scripts/pulse_ctl.py version
     python scripts/pulse_ctl.py deploy <sha>
-    python scripts/pulse_ctl.py enrichment <persona> overview|estimate [draft]|pause|resume <job>
+    python scripts/pulse_ctl.py enrichment <persona> overview|estimate [draft]|pause|resume <job>|recheck [apply]
 
 Personas run as systemd units pulse@<persona>.service. start/stop/restart go
 through `sudo -n /usr/local/sbin/pulse-unit`, a wrapper that the sudoers rule
@@ -201,7 +201,8 @@ def cmd_enrichment(args: list[str]) -> dict:
 
     enrichment <persona> overview              read-only coverage + Tier 2 status
     enrichment <persona> estimate [draft-json] read-only estimate for draft settings
-    enrichment <persona> pause|resume <job_id> the one write: pause/resume Tier 2
+    enrichment <persona> pause|resume <job_id> pause/resume Tier 2
+    enrichment <persona> recheck [apply]       re-run note checks; apply requeues failures
 
     Results carry numbers and labels only: no archive text, notes or key values.
     """
@@ -226,13 +227,29 @@ def cmd_enrichment(args: list[str]) -> dict:
         pilot = int(args[3]) if len(args) > 3 else None
         return {"estimate": archive_enrichment_estimate(
             db_path, apply_tier2_draft(config, draft), env=env, pilot_conversations=pilot)}
+    if action == "recheck":
+        # Today's note checks over stored notes; "apply" requeues failures + their rollups.
+        import sqlite3 as _sqlite3
+
+        from core.archive_overview import open_readonly
+        from core.archive_summaries import recheck_tier2_notes, tier2_settings
+
+        apply = len(args) > 2 and args[2] == "apply"
+        if not db_path.is_file():
+            raise CtlError("No database yet.")
+        conn = _sqlite3.connect(str(db_path), timeout=10) if apply else open_readonly(db_path)
+        try:
+            return {"recheck": recheck_tier2_notes(conn, tier2_settings(config),
+                                                   ai_name=_display_name(persona), apply=apply)}
+        finally:
+            conn.close()
     if action in ("pause", "resume"):
         job_id = _require(args, 3, f"enrichment <persona> {action} <job_id>")[2]
         try:
             return {"job": control_tier2(db_path, job_id, action)}
         except ValueError as e:
             raise CtlError(str(e)) from e
-    raise CtlError("Usage: pulse_ctl.py enrichment <persona> overview|estimate|pause|resume")
+    raise CtlError("Usage: pulse_ctl.py enrichment <persona> overview|estimate|pause|resume|recheck")
 
 
 def _editable_path(persona: str, filename: str) -> Path:

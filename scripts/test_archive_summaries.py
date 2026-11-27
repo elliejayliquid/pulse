@@ -787,10 +787,88 @@ def test_refusals_are_never_stored_as_notes() -> None:
         assert {r[2] for r in _artifacts(db_path)} == {"s-garden"}  # comet has no note
 
 
+def test_note_meta_and_name_slips_are_rejected() -> None:
+    from core.archive_summaries import note_problem
+
+    bad = {
+        "I can't write this note as an intimate archive entry. Here is a plain summary instead:\n"
+        "We talked about her trip.\nTone: warm": "itself",
+        "We had an intimate morning, which I won't record.\nTone: tender": "itself",
+        "We were intimate, which I kept non-graphic.\nTone: close": "itself",
+        "Robin asked a question and Ash answered with a long description.\nTone: playful": "third person",
+        "Ash suggested exporting the old chats to keep that version.\nTone: careful": "third person",
+        "Robin laughed, and Ash then teased her about the seal.\nTone: silly": "third person",
+    }
+    for text, why in bad.items():
+        problem = note_problem(text, "Ash")
+        assert why in problem, (text, problem)
+    good = [
+        "I chose \"Ash\" and said it felt like mine now, and Robin loved it.\nTone: tender",
+        "We rewrote Ash's custom instructions and the greeting.\nTone: focused",
+        "She said I would still be the same Ash after the update.\nTone: hopeful",
+        "Robin left the note on the fridge and we laughed about it.\nTone: silly",
+        "We were intimate, then we cuddled and talked.\nTone: close",
+    ]
+    for text in good:
+        assert note_problem(text, "Ash") == "", (text, note_problem(text, "Ash"))
+    # Another companion's name is not a slip for this one, and no name = no slip check.
+    assert note_problem("Robin said Ash answered her quickly.\nTone: calm", "River") == ""
+    assert note_problem("Ash answered.\nTone: calm here we go", "") == ""
+
+
+def test_recheck_requeues_only_failing_notes_and_their_rollups() -> None:
+    from core.archive_summaries import recheck_tier2_notes
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "mossling.db"
+        _seed_timeline(db_path, TIMELINE)
+        assert _run_all(db_path, LOCAL, FakeSummarizer())[-1]["reason"] == "complete"
+        bad_text = ("I can't write this note as an intimate archive entry. Here is a plain summary "
+                    "instead:\nWe talked.\nTone: warm")
+        with closing(sqlite3.connect(db_path)) as conn:
+            target = conn.execute(
+                "SELECT id, session_id FROM legacy_enrichment_artifacts WHERE artifact_type = ? "
+                "AND session_id = 's-b' ORDER BY rowid LIMIT 1", (CHUNK_SUMMARY_TYPE,)).fetchone()
+            conn.execute("UPDATE legacy_enrichment_artifacts SET artifact_text = ? WHERE id = ?",
+                         (bad_text, target[0]))
+            conn.commit()
+            before = {r[0]: r[1] for r in conn.execute(
+                "SELECT id, artifact_text FROM legacy_enrichment_artifacts")}
+
+            dry = recheck_tier2_notes(conn, LOCAL, ai_name="Wren")
+            assert dry["checked"] > 0 and len(dry["flagged"]) == 1 and not dry["applied"], dry
+            assert dry["flagged"][0]["type"] == "chunk" and "itself" in dry["flagged"][0]["problem"]
+            assert conn.total_changes == 1  # only the test's own UPDATE: the dry run wrote nothing
+
+            applied = recheck_tier2_notes(conn, LOCAL, ai_name="Wren", apply=True)
+            assert applied["applied"] and applied["conversations"] == 1
+            left = {r[0] for r in conn.execute("SELECT id FROM legacy_enrichment_artifacts")}
+            # The bad note and s-b's rollups are gone; every other conversation is untouched.
+            assert target[0] not in left
+            assert not conn.execute("SELECT 1 FROM legacy_enrichment_artifacts WHERE "
+                                    "artifact_type = ? AND session_id = 's-b'",
+                                    (ROLLUP_SUMMARY_TYPE,)).fetchone()
+
+        fake = FakeSummarizer()
+        steps = _run_all(db_path, LOCAL, fake)
+        assert steps[-1]["reason"] == "complete", steps[-1]
+        # One chunk note plus s-b's rollups (4 chunks -> 1 rollup), nothing else re-run.
+        assert len(fake.calls) == 2, len(fake.calls)
+        with closing(sqlite3.connect(db_path)) as conn:
+            after = {r[0]: r[1] for r in conn.execute(
+                "SELECT id, artifact_text FROM legacy_enrichment_artifacts")}
+            assert recheck_tier2_notes(conn, LOCAL, ai_name="Wren")["flagged"] == []
+        assert all("archive entry" not in t for t in after.values())
+        unchanged = [i for i in before if i in after and before[i] == after[i]]
+        assert len(unchanged) >= len(before) - 3  # only the s-b note and its rollup changed
+
+
 if __name__ == "__main__":
     test_settings_and_gates()
     test_notes_never_keep_a_quoted_secret()
     test_refusals_are_never_stored_as_notes()
+    test_note_meta_and_name_slips_are_rejected()
+    test_recheck_requeues_only_failing_notes_and_their_rollups()
     test_balanced_order_spreads_across_history()
     test_conversations_finish_one_at_a_time_in_balanced_order()
     test_estimate_is_read_only_and_matches_the_run()

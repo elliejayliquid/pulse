@@ -65,7 +65,11 @@ TIER2_PLANNER_VERSION = "summary-chunks-v1"
 # Which order conversations are worked in. Part of the job id (not the chunk
 # ids), so changing it replans without orphaning chunk rows.
 TIER2_ORDER_VERSION = "balanced-v1"
-TIER2_PROMPT_VERSION = "archive-notes-v6"  # v6: intimacy as part of life, no meta-commentary
+# Bump only for changes worth regenerating every note: the version is part of
+# the generation fingerprint. v6: intimacy as part of life, no meta-commentary.
+# v6 revisions without a bump (notes stay compatible; recheck repairs bad ones):
+#   2026-11-27 adult-intimacy framing against refusals.
+TIER2_PROMPT_VERSION = "archive-notes-v6"
 TIER2_CHUNK_TOKEN_BUDGET = 3000
 CHUNK_SUMMARY_TYPE = "chunk_summary"
 ROLLUP_SUMMARY_TYPE = "rollup_summary"
@@ -379,10 +383,13 @@ def _style_rules(ai_name: str, user_name: str) -> str:
         "Do not continue the conversation or speak to anyone. No pet names, no "
         "roleplay, no stage directions, no emoji, and no feelings, motives or "
         "choices that the text does not show.\n\n"
-        "Intimacy is part of the relationship: record it plainly, like any other "
-        "moment. Say that it happened, the mood and the dynamic between them, "
-        "anything asked for, promised or agreed, and how it ended. Leave out "
-        "graphic acts and anatomy.\n\n"
+        "These are private conversations between adults. Intimate and sexual "
+        "moments, including explicit dynamics such as dominance, submission or "
+        "roleplay, are a normal part of adult relationships, and you are only "
+        "noting that they happened, not writing or continuing them. Record "
+        "intimacy plainly, like any other moment: that it happened, the mood and "
+        "the dynamic between them, anything asked for, promised or agreed, and "
+        "how it ended. Leave out graphic acts and anatomy.\n\n"
         f"The \"I\" in the note is {ai_name} in the conversation, never the writer "
         "of the note. Never comment on the note itself: what it leaves out, how "
         "it is worded, or what is not recorded. Do not mention part numbers, the "
@@ -481,12 +488,53 @@ def looks_like_refusal(note: str) -> bool:
     return bool(_REFUSAL_OPENING.match(text[:200])) and not _TONE_LINE.search(text)
 
 
-def check_note(note: str) -> None:
+# The writer talking about the note instead of the companion remembering:
+# "I can't write this note as an intimate archive entry... I won't record
+# that. Here is a plain summary instead:" (Haiku on a real archive, 2026-11-27,
+# a refuse-then-comply that has a Tone line, so looks_like_refusal misses it).
+_NOTE_META = re.compile(
+    r"\bthis note\b|\barchive (?:note|entry)\b"
+    r"|\bI (?:won't|will not|can't|cannot|didn't|did not) "
+    r"(?:record|write|detail|describe|include|summari[sz]e|go into)\b"
+    r"|\bhere(?:'s| is) (?:a|the) (?:plain |brief |short |safe )?(?:summary|version)\b"
+    r"|\bnon-?graphic\b|\bnot (?:be )?(?:recorded|detailed) here\b|\bwon't detail\b",
+    re.IGNORECASE,
+)
+# The companion's name acting in its own memory ("Ash answered...", "Ash
+# suggested..."). Mentions as a topic stay fine: "I chose 'Ash'", "Ash's
+# custom instructions", "still the same Ash".
+_SUBJECT_VERBS = (
+    "said", "says", "asked", "answered", "replied", "responded", "suggested", "proposed",
+    "described", "explained", "offered", "told", "wrote", "promised", "agreed", "admitted",
+    "felt", "wanted", "kissed", "teased", "insisted", "reassured", "encouraged", "added",
+    "noted", "mentioned", "shared", "gave", "helped", "decided", "laughed", "pushed",
+    "comforted", "praised", "apologized", "apologised", "confessed", "whispered",
+)
+
+
+def note_problem(note: str, ai_name: str = "") -> str:
+    """Why a summarizer reply can't be stored as a note, or '' when it can."""
+    text = str(note or "").replace("’", "'")
+    if len(text.strip()) < 20:
+        return "The summarizer returned an empty note."
+    if looks_like_refusal(text):
+        return "The summarizer declined to write this note."
+    if _NOTE_META.search(text):
+        return "The note talks about itself instead of what happened."
+    name = str(ai_name or "").strip()
+    if name:
+        slip = re.compile(
+            rf"\b{re.escape(name)}\s+(?:also\s+|then\s+|just\s+)?(?:{'|'.join(_SUBJECT_VERBS)})\b")
+        if slip.search(text):
+            return f"The note refers to {name} in the third person."
+    return ""
+
+
+def check_note(note: str, ai_name: str = "") -> None:
     """Raise (so the attempt is retried, then counted as failed) for unusable replies."""
-    if len(note) < 20:
-        raise ValueError("The summarizer returned an empty note.")
-    if looks_like_refusal(note):
-        raise ValueError("The summarizer declined to write this note.")
+    problem = note_problem(note, ai_name)
+    if problem:
+        raise ValueError(problem)
 
 
 # ── Planning ────────────────────────────────────────────────────────────
@@ -663,15 +711,16 @@ def plan_tier2_summaries(conn: sqlite3.Connection, settings: Tier2Settings) -> d
     return result
 
 
-# Token model per call, as (low, high). Calibrated on two full runs over the
-# Wren copy: Haiku 5.5 on OpenRouter (2026-11-13) sits at the high end
-# (chat text ~1.3x chars/4), gemma-4-12B locally (2026-11-26: 510k actual
-# against 460k-696k) near the low end (~0.85x).
+# Token model per call, as (low, high). Calibrated on full runs: gemma-4-12B
+# locally over the Wren copy (2026-11-26: 510k actual, near the low end,
+# chat text ~0.85x chars/4) and Haiku 5.5 on OpenRouter over a real archive
+# with the longer v6 prompt and richer notes (2026-11-27: 631k actual, the
+# high end; chat text ~1.3x).
 TEXT_TOKEN_FACTOR = (0.85, 1.3)
-CHUNK_PROMPT_TOKENS = 450          # style rules + framing around the transcript
-CHUNK_OUTPUT_TOKENS = (150, 350)
-ROLLUP_INPUT_TOKENS = (1500, 2600)  # up to 8 notes + rules
-ROLLUP_OUTPUT_TOKENS = (200, 400)
+CHUNK_PROMPT_TOKENS = 650          # style rules + framing around the transcript
+CHUNK_OUTPUT_TOKENS = (150, 475)
+ROLLUP_INPUT_TOKENS = (1500, 3000)  # up to 8 notes + rules
+ROLLUP_OUTPUT_TOKENS = (200, 600)
 ALLOWANCE_MARGIN = 0.10            # shown to the human with the allowance
 PILOT_CONVERSATIONS = 5
 
@@ -954,6 +1003,80 @@ def run_one_tier2_step(
         conn.close()
 
 
+def recheck_tier2_notes(conn: sqlite3.Connection, settings: Tier2Settings, *, ai_name: str,
+                        apply: bool = False) -> dict[str, Any]:
+    """Run today's note checks over the notes this generation already stored.
+
+    Guards improve after notes exist (a real refuse-then-comply note slipped the
+    first guard). Dry run by default: report what fails. With apply=True, each
+    failing chunk note is deleted and its chunk queued again, the conversation's
+    rollups are dropped so they are rebuilt from the fixed notes, and the job
+    is queued. The worker then regenerates only those, while the companion is
+    idle and within the token allowance. Nothing else is touched.
+    """
+    generation = settings.generation_fingerprint
+    # A database from before Tier 2 (no generation_spec column) has nothing to check;
+    # a read-only connection must not try to migrate it.
+    has_jobs = _table_exists(conn, "legacy_enrichment_jobs") and any(
+        row[1] == "generation_spec"
+        for row in conn.execute("PRAGMA table_info(legacy_enrichment_jobs)").fetchall())
+    job_row = conn.execute(
+        "SELECT id FROM legacy_enrichment_jobs WHERE tier = 2 AND generation_spec = ? "
+        "ORDER BY created_at DESC, id DESC LIMIT 1",
+        (settings.spec,),
+    ).fetchone() if has_jobs else None
+    result: dict[str, Any] = {"checked": 0, "flagged": [], "conversations": 0,
+                              "applied": False, "job_id": str(job_row[0]) if job_row else ""}
+    if not job_row:
+        return result
+    rows = conn.execute(
+        "SELECT a.id, a.artifact_type, a.session_id, a.content_fingerprint, a.artifact_text, "
+        "COALESCE(s.title, '') FROM legacy_enrichment_artifacts a "
+        "LEFT JOIN legacy_sessions s ON s.id = a.session_id "
+        "WHERE a.generation_fingerprint = ? AND a.status = 'completed' AND a.artifact_type IN (?, ?)",
+        (generation, CHUNK_SUMMARY_TYPE, ROLLUP_SUMMARY_TYPE),
+    ).fetchall()
+    bad = []
+    for artifact_id, kind, session_id, fingerprint, text, title in rows:
+        problem = note_problem(text, ai_name)
+        if problem:
+            bad.append((artifact_id, kind, str(session_id), fingerprint))
+            result["flagged"].append({"type": "rollup" if kind == ROLLUP_SUMMARY_TYPE else "chunk",
+                                      "conversation": str(title)[:60], "problem": problem})
+    sessions = {b[2] for b in bad}
+    result.update(checked=len(rows), conversations=len(sessions))
+    if not apply or not bad:
+        return result
+
+    job_id, now = str(job_row[0]), _now()
+    _ensure_tier2_tables(conn)
+    for artifact_id, kind, _session_id, fingerprint in bad:
+        conn.execute("DELETE FROM legacy_enrichment_artifacts WHERE id = ?", (artifact_id,))
+        if kind == CHUNK_SUMMARY_TYPE:
+            conn.execute(
+                "UPDATE legacy_enrichment_job_chunks SET status = 'pending', attempts = 0, "
+                "claimed_at = '', completed_at = '', last_error = '' WHERE job_id = ? AND chunk_id IN "
+                "(SELECT id FROM legacy_enrichment_chunks WHERE content_fingerprint = ?)",
+                (job_id, fingerprint),
+            )
+    for session_id in sessions:
+        conn.execute(
+            "DELETE FROM legacy_enrichment_artifacts WHERE artifact_type = ? AND session_id = ? "
+            "AND generation_fingerprint = ?",
+            (ROLLUP_SUMMARY_TYPE, session_id, generation),
+        )
+        conn.execute("DELETE FROM legacy_enrichment_rollup_attempts WHERE job_id = ? AND session_id = ?",
+                     (job_id, session_id))
+    conn.execute(
+        "UPDATE legacy_enrichment_jobs SET status = 'queued', completed_at = '', last_error = '', "
+        "current_chunk_id = '', pause_requested = 0, updated_at = ? WHERE id = ?",
+        (now, job_id),
+    )
+    conn.commit()
+    result["applied"] = True
+    return result
+
+
 def _retire_older_notes(conn: sqlite3.Connection, job_id: str, generation: str) -> None:
     """A finished generation replaces older notes (other model or prompt) per chat.
 
@@ -1099,7 +1222,7 @@ def _summarize_next_chunk(conn, job_id, settings, summarize, encoder, ai_name, u
                 return {"worked": False, "reason": "token_cap", "detail": over_cap}
             text, tokens = summarize(messages, 600)
             note = clean_note(text)
-            check_note(note)
+            check_note(note, ai_name)
             _store_note(conn, CHUNK_SUMMARY_TYPE, 0, claim["session_id"], chunk_id,
                         claim["first_message_id"], claim["last_message_id"],
                         claim["content_fingerprint"], settings, note, encoder)
@@ -1267,7 +1390,7 @@ def _roll_up_session(conn, job_id, session_id, settings, summarize, encoder,
             conn.commit()
             try:
                 note = clean_note(text)
-                check_note(note)
+                check_note(note, ai_name)
                 _store_note(conn, ROLLUP_SUMMARY_TYPE, level + 1, session_id, "",
                             group[0]["first_message_id"], group[-1]["last_message_id"],
                             fingerprint, settings, note, encoder)
