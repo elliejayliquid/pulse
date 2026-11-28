@@ -21,6 +21,7 @@ import yaml
 import numpy as np
 from core.embeddings import blob_to_vec, embedding_to_blob, chunk_text, max_similarity
 from core.db import normalize_resident_id
+from core.archive_hints import ArchiveHinter
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +95,7 @@ class ContextManager:
         self.config = config
         self.paths = config.get("paths", {})
         self._journal_skill = None  # Set via set_journal_skill() after engine init
+        self._archive_hinter = ArchiveHinter(config)  # off unless context.archive_hints.enabled
         self._inject_skills = []   # Skills whose get_context() is injected into every prompt
 
         # Database references (set in pulse.py during startup)
@@ -1725,6 +1727,17 @@ You decide when to lift the timeout — not the human."""
         ])
         return messages
 
+    def _archive_hint(self, user_message: str) -> str:
+        """One invitation line for an archived conversation, or "" (the usual case)."""
+        if not self._archive_hinter.enabled or not isinstance(user_message, str):
+            return ""
+        db_path = getattr(self._db, "db_path", None)
+        try:
+            return self._archive_hinter.hint_for(db_path, user_message, _get_embedding_model())
+        except Exception as e:  # a hint must never cost the reply
+            logger.warning(f"Archive hint failed: {e}")
+            return ""
+
     def build_conversation_prompt(self, user_message: str, history: list[dict] = None,
                                    image_url: str = None, timeout_state: dict = None,
                                    skill_summary: list[dict] = None,
@@ -1817,6 +1830,9 @@ You decide when to lift the timeout — not the human."""
         recall_block = self._truncate_to_budget(
             memories_recall, self.budget.get("memories", 2000)
         )
+        # At most one dated invitation to an archived conversation; almost
+        # always empty (core/archive_hints.py has the guards).
+        archive_hint_block = self._archive_hint(user_message)
 
         # Journal (pinned identity entries — so the companion knows itself in conversation)
         journal_block = self._truncate_to_budget(
@@ -1884,6 +1900,8 @@ You decide when to lift the timeout — not the human."""
             volatile_parts.append(injected_block)
         if recall_block:
             volatile_parts.append(recall_block)
+        if archive_hint_block:
+            volatile_parts.append(archive_hint_block)
         if heartbeat_continuity_block:
             volatile_parts.append(heartbeat_continuity_block)
 
@@ -1942,6 +1960,7 @@ You decide when to lift the timeout — not the human."""
             ("timeout", timeout_block),
             ("injected_skills", injected_block),
             ("recall_hits", recall_block),
+            ("archive_hint", archive_hint_block),
             ("heartbeat_continuity", heartbeat_continuity_block),
             ("current_marker", f"{self.user_name}'s new message:"),
             ("current_message", current_message_measure),

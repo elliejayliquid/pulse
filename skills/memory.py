@@ -22,6 +22,7 @@ import numpy as np
 from skills.base import BaseSkill
 from core.archive_enrichment import DEFAULT_TIER1_MODEL, TIER1_ARTIFACT_TYPE
 from core.archive_summaries import CHUNK_SUMMARY_TYPE, ROLLUP_SUMMARY_TYPE, note_segments
+from core.archive_hints import log_archive_event
 from core.context import _get_embedding_model
 from core.db import normalize_resident_id
 from core.journal_mirror import journal_memory_embedded_text
@@ -1371,11 +1372,18 @@ class MemorySkill(BaseSkill):
                 if self._legacy_has_summaries(conn)
                 else []
             )
-            return self._format_legacy_search(
+            result = self._format_legacy_search(
                 query, raw_rows, rag_rows, limit, passage_rows=passage_rows,
             )
         finally:
             conn.close()
+        # Archive hints stay quiet after he searched, and treat what he found
+        # as fresh in mind (core/archive_hints.py).
+        found = list(dict.fromkeys(
+            str(item.get("session_id") or "") for _, item in rag_rows[:limit]
+        )) or [""]
+        log_archive_event(self._legacy_db_path(), "search", found)
+        return result
 
     def _legacy_passage_vectors(self, conn: sqlite3.Connection
                                 ) -> tuple[np.ndarray, list[dict]] | None:
@@ -2078,6 +2086,7 @@ class MemorySkill(BaseSkill):
                 return f"Message ID {message_id} not found in legacy archive."
 
             session_id = row[0]
+            log_archive_event(self._legacy_db_path(), "open", [str(session_id)])
 
             # Get session title
             sess_row = conn.execute(
