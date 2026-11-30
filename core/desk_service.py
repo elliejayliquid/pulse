@@ -22,6 +22,7 @@ from core.desk import (
     decompress,
     diff_stats,
     diff_text,
+    utc_now,
 )
 
 MAX_IMPORT_CHARS = 2_000_000
@@ -207,6 +208,57 @@ def add_note(db_path: Path, doc_id: int, text: str) -> dict:
         last = store.last_share(doc["id"])
         note_id = store.add_note(doc["id"], text, "human", last["id"] if last else None)
     return {"note_id": note_id, "version": last["number"] if last else None}
+
+
+def delete_note(db_path: Path, doc_id: int, note_id: int) -> dict:
+    """Delete one of the human's own notes. Returns the row so it can be restored.
+
+    The companion's notes-to-self are his working memory and can't be
+    deleted from here.
+    """
+    with closing(_connect(db_path, write=True)) as conn:
+        if not _has_desk(conn):
+            raise DeskError("This persona has no writing desk yet.")
+        rows = _rows(conn, "SELECT id, doc_id, version_id, author, text, created_at FROM desk_notes "
+                           "WHERE id = ? AND doc_id = ?", (int(note_id), int(doc_id)))
+        if not rows:
+            raise DeskError("That note isn't there anymore.")
+        note = rows[0]
+        if note["author"] != "human":
+            raise DeskError("Only your own notes can be deleted.")
+        with conn:
+            conn.execute("DELETE FROM desk_notes WHERE id = ?", (note["id"],))
+    return {"deleted": note}
+
+
+def restore_note(db_path: Path, doc_id: int, note: dict) -> dict:
+    """Undo delete_note: put the row back with its id, version and date."""
+    if not isinstance(note, dict) or note.get("author") != "human":
+        raise DeskError("Nothing to restore.")
+    text = str(note.get("text") or "").strip()
+    if not text or len(text) > MAX_NOTE_CHARS:
+        raise DeskError("Nothing to restore.")
+    with closing(_connect(db_path, write=True)) as conn:
+        if not _has_desk(conn):
+            raise DeskError("This persona has no writing desk yet.")
+        if not conn.execute("SELECT 1 FROM desk_documents WHERE id = ?", (int(doc_id),)).fetchone():
+            raise DeskError(f"Draft #{doc_id} isn't on the desk.")
+        version_id = note.get("version_id")
+        if version_id is not None and not conn.execute(
+                "SELECT 1 FROM desk_versions WHERE id = ? AND doc_id = ?",
+                (int(version_id), int(doc_id))).fetchone():
+            version_id = None  # that version was pruned meanwhile
+        note_id = int(note["id"]) if note.get("id") is not None else None
+        if note_id is not None and conn.execute(
+                "SELECT 1 FROM desk_notes WHERE id = ?", (note_id,)).fetchone():
+            note_id = None  # never overwrite another note
+        with conn:
+            cur = conn.execute(
+                "INSERT INTO desk_notes (id, doc_id, version_id, author, text, created_at) "
+                "VALUES (?, ?, ?, 'human', ?, ?)",
+                (note_id, int(doc_id), version_id, text,
+                 str(note.get("created_at") or "") or utc_now()))
+    return {"note_id": cur.lastrowid}
 
 
 def import_edit(db_path: Path, doc_id: int, text: str, base_updated_at: str = "",

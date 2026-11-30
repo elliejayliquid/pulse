@@ -262,6 +262,8 @@ def cmd_desk(args: list[str]) -> dict:
     desk <persona> diff <doc_id> <a> [b]
     desk <persona> note <doc_id>                       (note text on stdin)
     desk <persona> import <doc_id> [base_updated_at]   (edited text on stdin)
+    desk <persona> delete-note <doc_id> <note_id>      (the human's own notes only)
+    desk <persona> restore-note <doc_id>               (deleted note JSON on stdin)
     """
     persona, action = _require(args, 2, "desk <persona> overview|detail|version|diff|note|import")
     _persona_dir(persona)
@@ -296,6 +298,15 @@ def cmd_desk(args: list[str]) -> dict:
         if action == "import":
             base = args[3] if len(args) > 3 else ""
             return desk_service.import_edit(db_path, doc_id(), stdin_text(), base)
+        if action == "delete-note":
+            note_id = int(_require(args, 4, "desk <persona> delete-note <doc_id> <note_id>")[3])
+            return desk_service.delete_note(db_path, doc_id(), note_id)
+        if action == "restore-note":
+            try:
+                note = json.loads(stdin_text() or "{}")
+            except json.JSONDecodeError as e:
+                raise CtlError("The note to restore must be JSON.") from e
+            return desk_service.restore_note(db_path, doc_id(), note)
     except desk_service.DeskError as e:
         raise CtlError(str(e)) from e
     raise CtlError("Usage: pulse_ctl.py desk <persona> overview|detail|version|diff|note|import")

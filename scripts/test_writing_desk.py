@@ -40,7 +40,7 @@ class FakeModel:
         return np.stack([self._vec(t) for t in texts]) if texts else np.zeros((0, self.DIM))
 
 
-def make_skill(tmp: Path, model=None):
+def make_skill(tmp: Path, model=None, telegram=True):
     conn = sqlite3.connect(str(tmp / "p.db"))
     conn.row_factory = sqlite3.Row  # like PulseDatabase
     db = SimpleNamespace(conn=conn)
@@ -49,6 +49,7 @@ def make_skill(tmp: Path, model=None):
         "_user_name": "Robin",
         "_persona_name": "Ash",
         "paths": {"database": str(tmp / "p.db")},
+        "channels": {"telegram": {"enabled": telegram, "bot_token": "test-token" if telegram else ""}},
     }
     skill = DocumentsSkill(config)
     skill._embedding_model = lambda: model
@@ -393,6 +394,62 @@ def test_desk_service_reads_and_writes(tmp):
         pass
 
 
+def test_share_without_telegram(tmp):
+    """No Telegram: nothing is queued, and the companion is told where the human finds it."""
+    s = make_skill(tmp, telegram=False)
+    run(s, "write_draft", title="Quiet", text="Some words.")
+    out = run(s, "share_draft", draft="Quiet", note="Is the ending too soft?")
+    assert "nothing was sent" in out and "Writing Desk" in out and "v1" in out, out
+    assert s.pending_files == [] and s.pending_history_lines() == []
+    doc = s.store.get(1)
+    assert doc["status"] == "with_human"
+    assert s.store.versions(1)[0]["kind"] == "shared"
+    note = s.store.notes(1)[0]
+    assert note["author"] == "self" and note["text"] == "Is the ending too soft?" and note["version"] == 1
+    # enabled without a token counts as no Telegram, like pulse.py
+    s2 = make_skill(tmp)
+    s2.config["channels"]["telegram"]["bot_token"] = ""
+    assert DocumentsSkill(s2.config)._telegram is False
+
+
+def test_delete_and_restore_note(tmp):
+    from core import desk_service
+
+    db = tmp / "p.db"
+    s = make_skill(tmp)
+    run(s, "write_draft", title="Salt", text="one")
+    run(s, "share_draft", draft="#1")
+    run(s, "add_draft_note", draft="#1", text="his own note")
+    desk_service.add_note(db, 1, "my typo'd note")
+    notes = desk_service.detail(db, 1)["notes"]
+    mine = next(n for n in notes if n["author"] == "human")
+    his = next(n for n in notes if n["author"] == "self")
+
+    try:
+        desk_service.delete_note(db, 1, his["id"])
+        raise AssertionError("the companion's notes must not be deletable")
+    except desk_service.DeskError:
+        pass
+
+    deleted = desk_service.delete_note(db, 1, mine["id"])["deleted"]
+    assert [n["author"] for n in desk_service.detail(db, 1)["notes"]] == ["self"]
+    assert desk_service.overview(db)["drafts"][0]["human_notes"] is None
+
+    restored = desk_service.restore_note(db, 1, deleted)
+    assert restored["note_id"] == mine["id"], restored
+    back = next(n for n in desk_service.detail(db, 1)["notes"] if n["author"] == "human")
+    assert back["text"] == "my typo'd note" and back["version"] == 1 and back["created_at"] == mine["created_at"], back
+
+    # restoring twice never overwrites: the second copy gets a fresh id
+    again = desk_service.restore_note(db, 1, deleted)
+    assert again["note_id"] != mine["id"]
+    try:
+        desk_service.restore_note(db, 1, {**deleted, "author": "self"})
+        raise AssertionError("only human notes can be restored")
+    except desk_service.DeskError:
+        pass
+
+
 def test_overview_note_status(tmp):
     """Cards say whether the companion revised the draft since the human's latest note."""
     from core import desk_service
@@ -471,6 +528,10 @@ def test_gui_editor_roundtrip(tmp):
     note = gui.desk_add_note("ash", 1, "Красиво.")
     assert note["ok"], note
     assert gui.desk_add_note("ash", 1, "  ")["ok"] is False
+    deleted = gui.desk_delete_note("ash", 1, note["note_id"])
+    assert deleted["ok"] and not gui.desk_detail("ash", 1)["notes"], deleted
+    assert gui.desk_restore_note("ash", 1, deleted["deleted"])["ok"]
+    assert gui.desk_detail("ash", 1)["notes"][0]["text"] == "Красиво."
 
     # Discard leaves the draft alone
     gui.desk_edit_open("ash", 1)

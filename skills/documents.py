@@ -132,6 +132,10 @@ class DocumentsSkill(BaseSkill):
         self._inbox = inbox_dir(config)
         self._user = str(config.get("_user_name") or "your human")
         self._self_name = str(config.get("_persona_name") or "")
+        # Same test pulse.py uses to start the Telegram channel. Without it,
+        # shared drafts reach the human through the GUI's Writing Desk.
+        tg = (config.get("channels") or {}).get("telegram") or {}
+        self._telegram = bool(tg.get("enabled") and tg.get("bot_token"))
         db = config.get("_db")  # the persona's own DB: desks are private
         self.store: DeskStore | None = None
         if db is not None and getattr(db, "conn", None) is not None:
@@ -233,9 +237,11 @@ class DocumentsSkill(BaseSkill):
                   "status": {"type": "string", "enum": ["drafting", "revising", "archived"]}},
                  ["draft", "status"]),
             tool("share_draft",
-                 "Send a draft to your human to read and check: they get a reading "
-                 "copy (and can tap for an editable file). The exact text they "
-                 "receive is kept as a version, so their feedback stays tied to it.",
+                 "Share a draft with your human to read and check. Over Telegram "
+                 "they get a reading copy (and can tap for an editable file); "
+                 "otherwise it waits for them on the Writing Desk in the Pulse app. "
+                 "The exact text they receive is kept as a version, so their "
+                 "feedback stays tied to it.",
                  {"draft": draft,
                   "note": {"type": "string", "description": "A short note to go with it (what you'd like them to look at)."}},
                  ["draft"]),
@@ -727,6 +733,18 @@ class DocumentsSkill(BaseSkill):
         note = str(args.get("note") or "").strip()
         version = self.store.add_version(doc["id"], "shared")
         number = version["number"]
+        if not self._telegram:
+            # No channel to send a file through: mark it handed over and say
+            # truthfully where the human will find it.
+            if note:
+                self.store.add_note(doc["id"], note, "self", version["id"])
+            if doc["status"] != "finished":
+                self.store.update_fields(doc["id"], status="with_human")
+            return (f"\"{doc['title']}\" v{number} is marked as shared with {self._user}. "
+                    "There's no Telegram here, so nothing was sent: they'll find it on the "
+                    "Writing Desk in the Pulse app"
+                    + (", with your note attached" if note else "")
+                    + f". This exact text is kept as v{number}.")
         date = _fmt_date(version["created_at"])
         meta = f"v{number} · {doc['word_count']:,} words · {date}"
         page = render_reading_copy(doc["title"], body, meta, note, self._self_name)

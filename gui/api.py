@@ -3402,6 +3402,10 @@ class PulseAPI:
             elif op == "import":
                 result = desk_service.import_edit(db_path, int(args[0]), text or "",
                                                   str(args[1]) if len(args) > 1 else "")
+            elif op == "delete-note":
+                result = desk_service.delete_note(db_path, int(args[0]), int(args[1]))
+            elif op == "restore-note":
+                result = desk_service.restore_note(db_path, int(args[0]), json.loads(text or "{}"))
             else:
                 return {"ok": False, "error": f"Unknown desk operation: {op}"}
         except desk_service.DeskError as e:
@@ -3429,6 +3433,14 @@ class PulseAPI:
         if not isinstance(text, str) or not text.strip():
             return {"ok": False, "error": "The note is empty."}
         return self._desk_call(persona, "note", int(doc_id), text=text)
+
+    def desk_delete_note(self, persona: str, doc_id: int, note_id: int) -> dict:
+        return self._desk_call(persona, "delete-note", int(doc_id), int(note_id))
+
+    def desk_restore_note(self, persona: str, doc_id: int, note: dict) -> dict:
+        if not isinstance(note, dict):
+            return {"ok": False, "error": "Nothing to restore."}
+        return self._desk_call(persona, "restore-note", int(doc_id), text=json.dumps(note))
 
     # "Edit in my editor": export to a .md under gui_data, open it with the
     # system's default app, and bring the saved file back in on request.

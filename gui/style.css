@@ -4467,6 +4467,22 @@ textarea {
   font: 11px/1 var(--body);
 }
 
+.desk-note-delete {
+  margin-left: auto;
+  padding: 3px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-tertiary);
+  font: 600 11px/1 var(--body);
+  cursor: pointer;
+}
+
+.desk-note-delete:hover {
+  border-color: rgba(239, 68, 68, 0.35);
+  color: #fca5a5;
+}
+
 .desk-note p {
   margin: 0;
   color: var(--text-secondary);

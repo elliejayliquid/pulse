@@ -275,6 +275,8 @@ const fallbackApi = {
     };
   },
   async desk_add_note() { return { ok: false, error: "Run through pywebview to add notes." }; },
+  async desk_delete_note() { return { ok: false, error: "Run through pywebview to delete notes." }; },
+  async desk_restore_note() { return { ok: false, error: "Run through pywebview to restore notes." }; },
   async desk_edit_status() { return { ok: true, editing: null }; },
   async desk_edit_open() { return { ok: false, error: "Run through pywebview to edit in your editor." }; },
   async desk_edit_import() { return { ok: false, error: "Run through pywebview to bring edits in." }; },
@@ -7895,6 +7897,7 @@ function renderDeskDetail() {
               <div class="desk-note-head">
                 <strong>${escapeHtml(deskAuthorLabel(n.author))}</strong>
                 <span>${n.version ? `on v${escapeHtml(n.version)} / ` : ""}${escapeHtml(deskDate(n.created_at, true))}</span>
+                ${n.author === "human" ? `<button class="desk-note-delete" type="button" data-desk-delete-note="${escapeHtml(n.id)}" title="Delete this note (you can undo it right after)">Delete</button>` : ""}
               </div>
               <p>${escapeHtml(n.text)}</p>
             </div>`).join("")}
@@ -7932,6 +7935,9 @@ function renderDeskDetail() {
     await loadDeskOverview();
   });
   el("deskAddNoteBtn").addEventListener("click", () => { void addDeskNote(); });
+  el("deskDetail").querySelectorAll("[data-desk-delete-note]").forEach((button) => {
+    button.addEventListener("click", () => { void deleteDeskNote(Number(button.dataset.deskDeleteNote)); });
+  });
   el("deskDetail").querySelectorAll("[data-desk-compare]").forEach((button) => {
     button.addEventListener("click", () => { void showDeskDiff(Number(button.dataset.deskCompare)); });
   });
@@ -8061,6 +8067,44 @@ async function addDeskNote() {
   input.value = "";
   setDeskNotice(`Note added${result.version ? ` on v${result.version}` : ""}. ${deskCompanionName()} sees it first when they open the draft.`);
   await openDeskDetail(desk.detail.doc.id);
+}
+
+async function deleteDeskNote(noteId) {
+  const desk = state.desk;
+  if (!desk?.detail) return;
+  const note = (desk.detail.notes || []).find((n) => n.id === noteId);
+  if (!note) return;
+  const preview = note.text.length > 140 ? `${note.text.slice(0, 139)}…` : note.text;
+  const ok = await showConfirm(
+    "Delete this note?",
+    `<em>${escapeHtml(preview)}</em><br><br>It's removed from the desk. If ${escapeHtml(deskCompanionName())} already read it, they may still remember it.`,
+    "Delete",
+    "danger"
+  );
+  if (!ok) return;
+  const docId = desk.detail.doc.id;
+  const result = await api().desk_delete_note(state.current.name, docId, noteId);
+  if (!result.ok) {
+    setDeskNotice(result.error || "Couldn't delete the note.");
+    return;
+  }
+  desk.undoNote = { docId, note: result.deleted };
+  await openDeskDetail(docId);
+  setEditorNotice("deskNotice", "Note deleted.", "undo", undoDeskNoteDelete);
+}
+
+async function undoDeskNoteDelete() {
+  const desk = state.desk;
+  const pending = desk?.undoNote;
+  if (!pending) return;
+  desk.undoNote = null;
+  const result = await api().desk_restore_note(state.current.name, pending.docId, pending.note);
+  if (!result.ok) {
+    setDeskNotice(result.error || "Couldn't restore the note.");
+    return;
+  }
+  setDeskNotice("Note restored.");
+  if (desk.detail?.doc.id === pending.docId) await openDeskDetail(pending.docId);
 }
 
 async function showDeskDiff(number) {
