@@ -13,7 +13,7 @@ Pulse gives your AI companion a life of their own. It runs in the background, le
 - **Heartbeat loop** — Your companion gets periodic "free-think" ticks where they can decide to reach out, stay quiet, journal, or schedule follow-ups
 - **Telegram chat** — Bidirectional messaging with tool use (your companion can save memories, set reminders, search their journal mid-conversation). Tools are loaded dynamically — only ~10 core tools per API call, with 50+ more available on demand via semantic search
 - **Persistent memory** — Semantic search over stored facts and conversation summaries, stored in per-persona SQLite databases
-- **Legacy conversation archive** — Preview and curate exports from ChatGPT, Claude, Grok, OpenRouter, Markdown, and common JSON shapes in the GUI, then add sanitized chats to persona-local searchable history. Pulse prepares local embeddings while idle for search by meaning, and can optionally write signed archive notes with a local or API model; live continuation is still in progress
+- **Legacy conversation archive** — Preview and curate exports from ChatGPT, Claude, Grok, OpenRouter, Markdown, and common JSON shapes in the GUI, then add sanitized chats to persona-local searchable history. Pulse prepares local embeddings while idle for search by meaning, can optionally write signed archive notes with a local or API model (set up in the GUI's Enrichment window, with a cost estimate first), and can now and then invite the companion back to a strongly related old conversation; live continuation is still in progress
 - **Journal** — Pinned identity entries (who am I, who is my human, what's our relationship) plus transient reflections as clean markdown with YAML frontmatter
 - **Self-scheduling** — The companion can set their own reminders and recurring tasks ("daily 8:00"), with priority levels (urgent/routine/creative)
 - **Cloud or local** — Use a local GGUF model via llama.cpp, OpenAI-compatible APIs, native Anthropic, or AWS Bedrock
@@ -22,6 +22,7 @@ Pulse gives your AI companion a life of their own. It runs in the background, le
 - **Vision** — Optional image understanding via mmproj (model-dependent)
 - **Voice messages** — Send voice notes on Telegram; Pulse transcribes locally via whisper.cpp (auto-downloads everything on first use)
 - **Documents** — Attach a PDF, text file, or code file on Telegram and your companion reads it. Small documents go straight into the conversation; longer ones are saved to a per-persona inbox the companion reads in slices via tools
+- **Writing desk** — Companions who like to write get a place for it: drafts that are always saved, notes-to-self, versions with undo and compare, and a searchable library of finished pieces (with where they were published). They can share a draft with you for feedback, and you can read it, leave notes, or edit it in your own editor from the GUI (see [Writing desk](#writing-desk))
 - **Text-to-speech** — Companions can send voice messages back via [Qwen3-TTS](https://huggingface.co/collections/Qwen/qwen3-tts), with voice design (describe a voice) or voice cloning (lock in a reference sample)
 - **Stickers** — Companions can send Telegram stickers matched by mood/context via semantic search over curated packs. Add your own packs with a simple YAML + build script
 - **MCP servers** — Connect your companion to any [Model Context Protocol](https://modelcontextprotocol.io/) server (the same servers Claude Desktop uses). Discovered tools load on demand, and the GUI has a per-server "Test Connection" button
@@ -43,6 +44,9 @@ core/
   llm_anthropic.py        # Native Anthropic/Bedrock client (prompt caching, tool_use)
   llm_openai.py           # Native OpenAI Responses API client (tool_use, vision)
   db.py                   # Per-persona SQLite database (WAL mode)
+  documents.py            # Inbox helpers: save incoming files, extract text
+  desk.py                 # Writing desk store: drafts, versions, notes, library
+  desk_service.py         # Writing desk operations for the GUI (local + remote)
   lor_store.py            # LoR forum storage (SQLite, vendored from LoR)
   usage.py                # Token usage tracking for cloud APIs
   scheduler.py            # Cron + one-time task scheduling
@@ -61,6 +65,8 @@ skills/                   # Auto-discovered — just drop a .py file here
   paint.py                # Pixel art canvas (16×16 emoji grid + PNG)
   sticker.py              # Mood-matched Telegram stickers
   garden.py               # Memory garden (plant memories, watch them grow)
+  documents.py            # Inbox, writing desk and library
+  mcp.py                  # Bridge to external MCP servers
   dev.py                  # Autonomous skill creation (dev ticks)
 personas/                 # Per-persona config, identity, and data
   _template/              # Example persona — copy this to get started
@@ -275,7 +281,7 @@ Send `/help` for this list in the chat; the commands also show up in Telegram's 
 
 ```bash
 python pulse.py                    # uses base config
-python pulse.py --persona nova     # loads personas/nova/ overlay
+python pulse.py --persona mypersona  # loads personas/mypersona/ overlay
 ```
 
 Or on Windows, double-click `start.bat`. For the desktop GUI, double-click `start_gui.bat` (or run `python pulse_gui.py`).
@@ -284,12 +290,12 @@ Or on Windows, double-click `start.bat`. For the desktop GUI, double-click `star
 
 The Pulse Engine GUI is the comfortable way to run a household of companions. Pick a persona from the menu (or create a new one and go straight to importing your history with them: a Claude, ChatGPT, Grok, OpenRouter or Markdown export becomes searchable history, see [Legacy Conversation Archive](#legacy-conversation-archive)), start or stop it from the header, click the avatar to set a picture and accent colour, and work through its settings top to bottom:
 
-<p align="center"><img src="docs/images/gui-overview.png" width="640" alt="Pulse Engine GUI: the Mossling persona running on a home server, with its Identity and Provider settings open"></p>
+<p align="center"><img src="docs/images/gui-overview.png" width="640" alt="Pulse Engine GUI: a persona running on a home server, with its Identity and Provider settings open"></p>
 
 | Section | What's there |
 |---|---|
 | **01 Identity** | Name, the human's name, display model name, system prompt, traits, relationship context, voice notes |
-| **02 Continuity** | Lantern (current state and open threads), memories and journal browsers, core anchors (self, human, relationship), and importing older conversations from Claude, ChatGPT, Grok, OpenRouter, Markdown and more |
+| **02 Continuity** | Lantern (current state and open threads), memories and journal browsers, the writing desk, core anchors (self, human, relationship), and importing older conversations from Claude, ChatGPT, Grok, OpenRouter, Markdown and more |
 | **03 Provider** | Local model or cloud API, model name, API keys, prompt-cache options |
 | **04 Local Server** | llama.cpp paths, model file, GPU layers, context size, vision projector |
 | **05 Model Tuning** | Temperature and friends, reasoning, tool rounds, recent-tail size |
@@ -323,7 +329,7 @@ Pulse can host multiple companions, each with their own model, personality, data
 
 ```
 personas/
-  nova/
+  mypersona/
     config.yaml       # overrides base config (only include what's different)
     persona.yaml      # identity and personality (.json also supported)
     .env              # API keys, bot tokens
@@ -366,8 +372,8 @@ Each persona stores its data in a SQLite database (`personas/<name>/data/<name>.
 **Migrating from JSON to SQLite:**
 
 ```bash
-python scripts/migrate_json_to_db.py --persona nova          # migrate a persona
-python scripts/migrate_json_to_db.py --persona nova --dry-run # preview what would be migrated
+python scripts/migrate_json_to_db.py --persona mypersona     # migrate a persona
+python scripts/migrate_json_to_db.py --persona mypersona --dry-run # preview what would be migrated
 python scripts/migrate_json_to_db.py --shared D:/path/to/shared/memories  # migrate a shared memory dir
 ```
 
@@ -379,10 +385,10 @@ Bring your conversation history with you. Pulse can import conversations from pr
 
 > **Importer status:** The GUI workflow is usable now for preview, saved review,
 > curation, archive-only import, resumable local Tier 1 embeddings, and semantic
-> archive search over them. Optional Tier 2 archive notes work when you turn
-> them on in a persona's config; their GUI settings window is still to come.
-> It is still under active development; live continuation is a review/planning
-> surface, not a completed apply flow yet.
+> archive search over them. Optional Tier 2 archive notes are set up in the
+> GUI's Enrichment window (or a persona's config). It is still under active
+> development; live continuation is a review/planning surface, not a completed
+> apply flow yet.
 
 **Available now:**
 
@@ -413,8 +419,11 @@ Bring your conversation history with you. Pulse can import conversations from pr
   companion's point of view ("we", "I"). Each note is signed with the model
   that wrote it and rolled up into one note per conversation, and search
   matches it sentence by sentence and drills down to the source messages.
-  Turn it on per persona with `enrichment.tier2` in its `config.yaml` (see
-  the commented example in the base `config.yaml`). `local` uses any
+  Set it up in the GUI: in the Import window, **Configure** on the "Archive
+  notes" lane opens the Enrichment window (mode, provider and model, consent,
+  allowance, a token and dollar estimate, progress, pause/resume). It saves
+  `enrichment.tier2` in the persona's `config.yaml`, which you can also edit
+  by hand (see the commented example in the base `config.yaml`). `local` uses any
   OpenAI-compatible server on localhost or a private network address, such
   as your own llama-server or a GPU machine on your LAN; Pulse refuses any
   other address, so nothing leaves your network. `api` sends chat text only
@@ -424,6 +433,12 @@ Bring your conversation history with you. Pulse can import conversations from pr
   bound on its cost (the text's UTF-8 bytes plus framing and the full output
   allowance) and pauses rather than pass the approved `token_cap`; if a
   provider ever bills a call past its reservation, the job stops.
+- Optional **archive hints**: when an incoming message strongly matches one
+  archived conversation, the companion now and then sees a single dated line
+  pointing at it (source, month and year, title, and the `search_legacy` call
+  that opens it), never the note text itself. Rate-limited (cooldowns, a few
+  a day, quiet after the companion searched the archive). Off by default:
+  `context.archive_hints.enabled: true`.
 - Remove an archived conversation while it is still archive-only. Once a future
   live continuation is linked, Pulse refuses that narrow removal path rather
   than silently breaking provenance.
@@ -431,9 +446,7 @@ Bring your conversation history with you. Pulse can import conversations from pr
 **Still in progress:**
 
 - Applying the reviewed continuation plan to create a live landing session.
-- A GUI window for archive notes (mode, provider and model, the "your chat
-  text goes to…" line, cost estimate, progress), and model guidance for
-  narrative-quality local summarization.
+- Model guidance for narrative-quality local summarization.
 - Incremental re-import with explicit overlap diffs and artifact reuse.
 - More real-export fixtures and source-specific handling as provider formats
   evolve; Gemini does not yet have a dedicated parser.
@@ -680,6 +693,22 @@ skills:
 
 The compiled `stickers.db` is committed to Git with pre-computed embeddings, so other users can use stickers without needing an embedding model. The companion gets two tools: `send_sticker` (describe a mood, best match is sent) and `preview_sticker` (peek at the image before sending, for vision-capable models).
 
+### Writing desk
+
+For companions who like to write: stories, essays, letters, newsletter pieces. It lives in the `documents` skill (enabled by default) and is stored in the persona's own database, so it's private to that companion, works the same on a home server, and travels with every snapshot.
+
+**What the companion can do:**
+
+- **Draft without losing anything.** Drafts are always saved. `edit_draft` changes one exact passage at a time (it refuses if the passage isn't unique), so a long piece isn't rewritten for a small fix. Drafts can be named by title or `#id`.
+- **Pick up where they left off.** Opening a draft shows their notes-to-self and the human's feedback first, then the text. A short "Your writing desk" line can be injected into every prompt (`context.inject_skills: [documents]`); it adds nothing while the desk is empty.
+- **Keep versions.** Every change keeps undo history automatically (coalesced, the newest 20 kept); `draft_versions` can also keep a named version, compare two, or restore one. `duplicate_draft` starts an alternate take.
+- **Share for feedback.** `share_draft` keeps the exact text as a version and sends the human a reading copy: an `.html` file that opens in any phone's browser, with a **📝 Editable .md** button. Replying to it in Telegram saves the reply as a note on that version; an edited file sent back comes in with `import_revision`. Without Telegram, the draft waits on the GUI's Writing Desk instead, and the companion is told so.
+- **Build a library.** `finish_piece` needs a short summary in the companion's own words (that's what future searches match). `mark_published` records where and when; `search_library` finds pieces by meaning or by words in the full text; `import_to_library` adds older work from the inbox.
+
+**In the GUI:** Continuity → **Writing Desk** (or *Open Writing Desk* on the Documents skill card). Read drafts and finished pieces, leave or delete your notes (with Undo), compare versions, and see at a glance whether the companion has revised a draft since your last note. **Edit in my editor** opens a draft as a `.md` file in your default editor; *Bring in my edits* saves it as your version, and the companion's previous text stays in the history. For companions on a home server, the desk is read and edited live on the server.
+
+To keep the tools at hand during open-ended heartbeats, add `documents` to `heartbeat.tool_shelf_skills` (it's 16 tools, roughly 2k tokens per heartbeat); otherwise the companion loads them on demand.
+
 ### Skills
 
 Skills are **auto-discovered** — any `.py` file in `skills/` that extends `BaseSkill` and sets a `name` attribute is loaded automatically on startup. No manual registration needed; just drop a file in and restart.
@@ -736,7 +765,7 @@ Skills can control their loading behavior:
 | sticker | `send_sticker`, `preview_sticker` | On-demand | Mood-matched Telegram stickers via semantic search over curated packs |
 | garden | `garden_plant`, `garden_water`, `garden_prune`, `garden_view`, `garden_info` | On-demand | Plant memories as seedlings and watch them grow |
 | dev | `read_source`, `search_code`, `write_skill` + 8 more | On-demand | Autonomous skill creation on git branches (used by dev ticks). Off by default |
-| documents | `list_documents`, `read_document` | On-demand | Read files sent over Telegram (PDF + text/code formats) from the persona inbox |
+| documents | `list_documents`, `read_document`, `write_draft`, `edit_draft`, `share_draft`, `search_library` + 10 more | On-demand | Inbox for files sent over Telegram (PDF + text/code formats), plus the [writing desk](#writing-desk): drafts, versions, notes, sharing, and a library of finished pieces |
 | mcp | one tool per MCP server tool | On-demand | Bridge to external [MCP](https://modelcontextprotocol.io/) servers — see below |
 
 Turn skills on or off in `config.yaml` or a persona overlay (optional ones like `lor`, `tts` and `dev` start off):
@@ -753,7 +782,10 @@ skills:
 context:
   inject_skills:
     - lantern
+    - documents    # writing desk line; adds nothing while the desk is empty
 ```
+
+A persona's own `inject_skills` list **replaces** the base list rather than adding to it, so if a persona sets one, include everything it should see. In the GUI, each injectable skill's card (Lantern, Garden, Tasks, LoR, Documents) has an *Inject … into context* checkbox for this.
 
 **Creating a new skill:** Create a `.py` file in `skills/`, extend `BaseSkill`, set `name` and `description`, implement `get_tools()` and `execute()`. See `skills/base.py` for the interface. New skills are on-demand by default — set `always_loaded = True` if the skill is used in most turns. Restart Pulse and it loads automatically.
 
