@@ -977,6 +977,14 @@ class PulseEngine:
                 for sticker_id in queued:
                     await telegram.send_sticker(sticker_id)
 
+        # Writing desk — send drafts shared during a heartbeat/task
+        docs_skill = self.skill_registry.get_skill("documents")
+        if docs_skill and getattr(docs_skill, "pending_files", None):
+            if telegram and hasattr(telegram, "flush_desk_files"):
+                await telegram.flush_desk_files()
+            else:
+                docs_skill.pending_files.clear()
+
         # Web search — clear (not useful standalone)
         web_skill = self.skill_registry.get_skill("web_search")
         if web_skill:
@@ -1002,6 +1010,11 @@ class PulseEngine:
         paint_skill = self.skill_registry.get_skill("paint")
         if paint_skill and getattr(paint_skill, "pending_paint_info", None):
             parts.extend(paint_skill.pending_paint_info)
+
+        # Writing desk — drafts shared with the human
+        docs_skill = self.skill_registry.get_skill("documents")
+        if docs_skill and hasattr(docs_skill, "pending_history_lines"):
+            parts.extend(docs_skill.pending_history_lines())
 
         return "\n".join(parts) if parts else None
 

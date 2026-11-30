@@ -10,6 +10,7 @@ Uses python-telegram-bot (async version).
 
 import asyncio
 import base64
+import io
 import json
 import logging
 import uuid
@@ -891,6 +892,61 @@ class TelegramChannel(Channel):
                 return False
         return False
 
+    async def send_document_bytes(self, data: bytes, filename: str, caption: str = "",
+                                  reply_markup=None, retries: int = 3):
+        """Send an in-memory file as a Telegram document. Returns the Message or None.
+
+        Retries network errors like send_photo; the buffer is rebuilt per
+        attempt because the upload consumes it.
+        """
+        if not self.app or not self.chat_id:
+            return None
+        from telegram.error import BadRequest, NetworkError
+        for attempt in range(1, retries + 1):
+            try:
+                return await self.app.bot.send_document(
+                    chat_id=self.chat_id,
+                    document=InputFile(io.BytesIO(data), filename=filename),
+                    caption=caption[:1024] if caption else None,
+                    reply_markup=reply_markup,
+                    read_timeout=30, write_timeout=60, connect_timeout=15, pool_timeout=15,
+                )
+            except BadRequest as e:
+                logger.warning(f"Failed to send document {filename!r}: {e}")
+                return None
+            except NetworkError as e:
+                if attempt < retries:
+                    logger.warning(f"Document send attempt {attempt}/{retries} failed ({e!r}), retrying in 3s...")
+                    await asyncio.sleep(3)
+                else:
+                    logger.warning(f"Failed to send document after {retries} attempts: {e!r}")
+            except Exception as e:
+                logger.warning(f"Failed to send document {filename!r}: {e!r}")
+                return None
+        return None
+
+    async def flush_desk_files(self) -> int:
+        """Send drafts the companion shared (documents skill queue). Returns count sent."""
+        if not self._engine or not self._engine.skill_registry:
+            return 0
+        docs_skill = self._engine.skill_registry.get_skill("documents")
+        queued = list(getattr(docs_skill, "pending_files", None) or [])
+        if not queued:
+            return 0
+        docs_skill.pending_files.clear()
+        sent_count = 0
+        for item in queued:
+            markup = InlineKeyboardMarkup([[InlineKeyboardButton(
+                "📝 Editable .md", callback_data=f"desk_md:{item['version_id']}")]])
+            sent = await self.send_document_bytes(
+                item["data"], item["filename"], item["caption"], reply_markup=markup)
+            if sent:
+                docs_skill.on_share_sent(item, sent.message_id, self.chat_id)
+                sent_count += 1
+            else:
+                logger.error(f"Shared draft {item['title']!r} v{item['number']} could not be delivered")
+        return sent_count
+
     async def send_sticker(self, sticker_id: str):
         """Send a sticker to the user via Telegram file_id."""
         if not self.app or not self.chat_id:
@@ -1005,6 +1061,9 @@ class TelegramChannel(Channel):
             for img_path in garden_skill.pending_images:
                 await self.send_photo(img_path)
             garden_skill.pending_images.clear()
+
+        # Writing desk — drafts shared for reading
+        await self.flush_desk_files()
 
         return voice_sent
 
@@ -1481,6 +1540,15 @@ class TelegramChannel(Channel):
                 await self._process_voice_transcription(pending, reply_to.message_id)
                 return
 
+            # Reply to a shared draft: save it as feedback on that version and
+            # tell the companion which draft it's about.
+            if reply_to and self._engine.skill_registry:
+                docs_skill = self._engine.skill_registry.get_skill("documents")
+                if docs_skill and hasattr(docs_skill, "reply_context"):
+                    prefix = docs_skill.reply_context(reply_to.message_id, user_message)
+                    if prefix:
+                        user_message = prefix + user_message
+
             # Accumulate: add this part and reset the debounce timer.
             # If another part arrives within _accumulate_delay, the timer
             # resets and we keep collecting. When the timer fires, we
@@ -1705,6 +1773,12 @@ class TelegramChannel(Channel):
                 logger.info(f"Document saved to inbox: {saved.name} ({len(data)} bytes)")
 
                 message = self._compose_document_message(saved, caption)
+                docs_skill = (self._engine.skill_registry.get_skill("documents")
+                              if self._engine.skill_registry else None)
+                if docs_skill and hasattr(docs_skill, "revision_hint"):
+                    reply_to = update.message.reply_to_message
+                    message += docs_skill.revision_hint(
+                        saved.name, reply_to.message_id if reply_to else None)
                 self._last_user_message = message
 
                 reply, tools_used, reasoning, msg_db_ids = await self._engine.handle_message(
@@ -1842,6 +1916,26 @@ class TelegramChannel(Channel):
         elif not voice_sent:
             await self._reply_with_retry(user_msg, "(I'm having trouble thinking right now — llama-server might be down)")
 
+    async def _send_editable_draft(self, version_ref: str):
+        """Send the raw .md of a shared draft version (📝 button on a reading copy)."""
+        if not self._engine or not self._engine.skill_registry:
+            return
+        docs_skill = self._engine.skill_registry.get_skill("documents")
+        if not docs_skill or not hasattr(docs_skill, "editable_copy"):
+            return
+        try:
+            version_id = int(version_ref)
+        except (TypeError, ValueError):
+            return
+        item = docs_skill.editable_copy(version_id)
+        if not item:
+            await self.send("(That draft version isn't on the desk anymore.)")
+            return
+        sent = await self.send_document_bytes(item["data"], item["filename"], item["caption"])
+        if sent:
+            # A reply to the .md counts as feedback on the same version.
+            docs_skill.on_share_sent(item, sent.message_id, self.chat_id)
+
     async def _on_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle inline keyboard button taps (TTS, voice review)."""
         query = update.callback_query
@@ -1882,6 +1976,11 @@ class TelegramChannel(Channel):
                 except Exception:
                     pass
             logger.info(f"Voice draft cancelled (msg {query.message.message_id})")
+            return
+
+        # --- Writing desk: send the editable Markdown of a shared draft ---
+        if query.data and query.data.startswith("desk_md:"):
+            await self._send_editable_draft(query.data.split(":", 1)[1])
             return
 
         if query.data != "tts":

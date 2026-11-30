@@ -191,6 +191,7 @@ context:
     resident_affinity_weight: 0.02
   inject_skills:
     - lantern
+    - documents          # writing desk line; adds nothing while the desk is empty
   # How many story-so-far recaps to show in the prompt (0 = off).
   # recent_recaps: 3
 
@@ -284,7 +285,7 @@ skills:
   sticker:
     enabled: true                 # send_sticker — mood-matched Telegram stickers
   documents:
-    enabled: true                 # list_documents, read_document — files sent over Telegram
+    enabled: true                 # inbox (files sent over Telegram) + writing desk + library
   mcp:
     enabled: true                 # bridge to external MCP servers (no-op until servers are configured)
     # Connect your companion to Model Context Protocol servers — the same
