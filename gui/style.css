@@ -4348,6 +4348,27 @@ textarea {
   overflow-wrap: anywhere;
 }
 
+.desk-note-state {
+  flex: 0 0 auto;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font: 600 10px/1 var(--body);
+  white-space: nowrap;
+}
+
+.desk-note-state.waiting {
+  border-color: rgba(var(--accent-rgb), 0.3);
+  background: rgba(var(--accent-rgb), 0.08);
+  color: var(--accent-hover);
+}
+
+.desk-note-state.revised {
+  border-color: rgba(34, 197, 94, 0.3);
+  background: rgba(34, 197, 94, 0.08);
+  color: #86efac;
+}
+
 .desk-note-author {
   color: var(--text-primary);
   font-weight: 600;

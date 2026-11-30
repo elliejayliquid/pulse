@@ -79,6 +79,17 @@ def overview(db_path: Path) -> dict:
                 "JOIN (SELECT doc_id, MAX(id) AS id FROM desk_notes GROUP BY doc_id) m "
                 "ON m.id = n.id"))
         }
+        human_notes = {
+            r["doc_id"]: r for r in _rows(conn, (
+                "SELECT doc_id, COUNT(*) AS n, MAX(created_at) AS last_at FROM desk_notes "
+                "WHERE author = 'human' GROUP BY doc_id"))
+        }
+        latest_version = {
+            r["doc_id"]: r for r in _rows(conn, (
+                "SELECT v.doc_id, v.kind, v.created_at FROM desk_versions v "
+                "JOIN (SELECT doc_id, MAX(number) AS number FROM desk_versions GROUP BY doc_id) m "
+                "ON m.doc_id = v.doc_id AND m.number = v.number"))
+        }
         version_counts = {
             r["doc_id"]: r["n"] for r in _rows(conn, (
                 "SELECT doc_id, COUNT(*) AS n FROM desk_versions GROUP BY doc_id"))
@@ -94,6 +105,19 @@ def overview(db_path: Path) -> dict:
         note = last_notes.get(d["id"])
         d["last_note"] = ({"author": note["author"], "text": _first_line(note["text"]),
                            "created_at": note["created_at"]} if note else None)
+        # "Has he been back to it since my note?" — no resolve step, just the
+        # draft's last change vs the human's latest note (same UTC format).
+        # The human's own GUI edit also bumps updated_at; that isn't "him".
+        hn = human_notes.get(d["id"])
+        latest = latest_version.get(d["id"])
+        last_change_was_human = bool(
+            latest and latest["kind"] == "human_edit" and latest["created_at"] >= (d["updated_at"] or ""))
+        d["human_notes"] = ({
+            "count": hn["n"],
+            "last_at": hn["last_at"],
+            "revised_since": bool(d["updated_at"] and d["updated_at"] > hn["last_at"]
+                                  and not last_change_was_human),
+        } if hn else None)
         d["version_count"] = version_counts.get(d["id"], 0)
         shared = last_shared.get(d["id"])
         d["last_shared"] = ({"number": shared["number"], "created_at": shared["created_at"]}

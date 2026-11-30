@@ -238,6 +238,7 @@ const fallbackApi = {
         id: 1, title: "The Lighthouse", kind: "article", status: "with_human", word_count: 412,
         updated_at: "2026-11-29 21:10:00", version_count: 3, last_shared: { number: 3, created_at: "2026-11-29 21:10:00" },
         last_note: { author: "self", text: "next: the ending drags, tighten the last two paragraphs", created_at: "2026-11-29 21:12:00" },
+        human_notes: { count: 1, last_at: "2026-11-29 22:00:00", revised_since: false },
       }],
       library: [{
         id: 2, title: "On Tea", kind: "essay", status: "finished", word_count: 1830, updated_at: "2026-03-02 12:00:00",
@@ -7808,6 +7809,13 @@ function renderDeskCard(doc) {
     doc.published ? `published${doc.venue ? ` on ${doc.venue}` : ""}` : "",
   ].filter(Boolean);
   const when = doc.finished_at ? `finished ${deskDate(doc.finished_at)}` : `touched ${deskDate(doc.updated_at)}`;
+  const hn = doc.human_notes;
+  const noteState = hn ? `
+        <span class="desk-note-state ${hn.revised_since ? "revised" : "waiting"}" title="${escapeHtml(hn.revised_since
+          ? `${deskCompanionName()} has changed this draft since your latest note (${deskDate(hn.last_at, true)}).`
+          : `No changes from ${deskCompanionName()} since your latest note (${deskDate(hn.last_at, true)}).`)}">
+          ${escapeHtml(`${hn.count} ${hn.count === 1 ? "note" : "notes"} from ${deskHumanName()}`)} / ${hn.revised_since ? "revised since" : "not revised yet"}
+        </span>` : "";
   return `
     <button class="memory-card desk-card-item" type="button" data-doc-id="${escapeHtml(doc.id)}">
       <div class="memory-card-head">
@@ -7819,6 +7827,7 @@ function renderDeskCard(doc) {
       ${summary || note}
       <div class="memory-card-foot">
         <div class="memory-badges">${badges.map((b) => `<span>${escapeHtml(b)}</span>`).join("")}</div>
+        ${noteState}
       </div>
     </button>`;
 }

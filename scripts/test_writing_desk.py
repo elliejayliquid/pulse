@@ -393,6 +393,42 @@ def test_desk_service_reads_and_writes(tmp):
         pass
 
 
+def test_overview_note_status(tmp):
+    """Cards say whether the companion revised the draft since the human's latest note."""
+    from core import desk_service
+
+    db = tmp / "p.db"
+    s = make_skill(tmp)
+    run(s, "write_draft", title="Salt", text="one")
+    assert desk_service.overview(db)["drafts"][0]["human_notes"] is None
+
+    def backdate(table, minutes):
+        s.store.conn.execute(f"UPDATE {table} SET created_at = datetime(created_at, ?)", (f"-{minutes} minutes",))
+        if table == "desk_documents":
+            s.store.conn.execute("UPDATE desk_documents SET updated_at = datetime(updated_at, ?)", (f"-{minutes} minutes",))
+        s.store.conn.commit()
+
+    backdate("desk_documents", 30)
+    desk_service.add_note(db, 1, "first note")
+    desk_service.add_note(db, 1, "second note")
+    hn = desk_service.overview(db)["drafts"][0]["human_notes"]
+    assert hn["count"] == 2 and hn["revised_since"] is False, hn
+
+    backdate("desk_notes", 20)
+    run(s, "edit_draft", draft="#1", new_text="two")  # the companion revises
+    assert desk_service.overview(db)["drafts"][0]["human_notes"]["revised_since"] is True
+
+    # A fresh note, then the human's own GUI edit: still "not revised yet"
+    backdate("desk_documents", 15)
+    backdate("desk_versions", 15)
+    desk_service.add_note(db, 1, "third note")
+    s.store.conn.execute("UPDATE desk_notes SET created_at = datetime(created_at, '-1 minutes') WHERE text='third note'")
+    s.store.conn.commit()
+    desk_service.import_edit(db, 1, "one\n\ntwo, edited by the human")
+    hn = desk_service.overview(db)["drafts"][0]["human_notes"]
+    assert hn["count"] == 3 and hn["revised_since"] is False, hn
+
+
 def test_gui_editor_roundtrip(tmp):
     """PulseAPI's desk methods for a local persona, editor launch stubbed out."""
     from gui.api import PulseAPI
