@@ -14,6 +14,7 @@ GUI. Every command prints exactly one JSON object on stdout; exit code 0 means
     python scripts/pulse_ctl.py version
     python scripts/pulse_ctl.py deploy <sha>
     python scripts/pulse_ctl.py enrichment <persona> overview|estimate [draft]|pause|resume <job>|recheck [apply]
+    python scripts/pulse_ctl.py desk <persona> overview|detail <id>|version <id> <n>|diff <id> <a> [b]|note <id>|import <id> [base]
 
 Personas run as systemd units pulse@<persona>.service. start/stop/restart go
 through `sudo -n /usr/local/sbin/pulse-unit`, a wrapper that the sudoers rule
@@ -250,6 +251,54 @@ def cmd_enrichment(args: list[str]) -> dict:
         except ValueError as e:
             raise CtlError(str(e)) from e
     raise CtlError("Usage: pulse_ctl.py enrichment <persona> overview|estimate|pause|resume|recheck")
+
+
+def cmd_desk(args: list[str]) -> dict:
+    """The writing desk, read and edited live for the GUI (designs/writing_desk.md §7).
+
+    desk <persona> overview
+    desk <persona> detail <doc_id>
+    desk <persona> version <doc_id> <n>
+    desk <persona> diff <doc_id> <a> [b]
+    desk <persona> note <doc_id>                       (note text on stdin)
+    desk <persona> import <doc_id> [base_updated_at]   (edited text on stdin)
+    """
+    persona, action = _require(args, 2, "desk <persona> overview|detail|version|diff|note|import")
+    _persona_dir(persona)
+    from core import desk_service
+    from core.archive_overview import load_persona_config
+
+    _config, _env, db_path = load_persona_config(APP_ROOT, persona)
+
+    def doc_id() -> int:
+        try:
+            return int(_require(args, 3, f"desk <persona> {action} <doc_id>")[2])
+        except ValueError as e:
+            raise CtlError("The draft id must be a number.") from e
+
+    def stdin_text() -> str:
+        return sys.stdin.buffer.read().decode("utf-8", errors="replace")
+
+    try:
+        if action == "overview":
+            return desk_service.overview(db_path)
+        if action == "detail":
+            return desk_service.detail(db_path, doc_id())
+        if action == "version":
+            number = int(_require(args, 4, "desk <persona> version <doc_id> <n>")[3])
+            return desk_service.version_text(db_path, doc_id(), number)
+        if action == "diff":
+            a = int(_require(args, 4, "desk <persona> diff <doc_id> <a> [b]")[3])
+            b = int(args[4]) if len(args) > 4 and args[4] else None
+            return desk_service.diff(db_path, doc_id(), a, b)
+        if action == "note":
+            return desk_service.add_note(db_path, doc_id(), stdin_text())
+        if action == "import":
+            base = args[3] if len(args) > 3 else ""
+            return desk_service.import_edit(db_path, doc_id(), stdin_text(), base)
+    except desk_service.DeskError as e:
+        raise CtlError(str(e)) from e
+    raise CtlError("Usage: pulse_ctl.py desk <persona> overview|detail|version|diff|note|import")
 
 
 def _editable_path(persona: str, filename: str) -> Path:
@@ -569,6 +618,7 @@ COMMANDS = {
     "version": cmd_version,
     "deploy": cmd_deploy,
     "enrichment": cmd_enrichment,
+    "desk": cmd_desk,
 }
 
 

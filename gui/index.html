@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Pulse Engine</title>
-  <link rel="stylesheet" href="style.css?v=20261126d">
+  <link rel="stylesheet" href="style.css?v=20261130a">
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
@@ -136,6 +136,26 @@
               </div>
               <div class="continuity-actions">
                 <button class="continuity-btn" type="button" data-continuity-action="browse-journal" title="Browse journal entries">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+                  <span>Browse</span>
+                </button>
+              </div>
+            </article>
+
+            <article class="continuity-row">
+              <div class="continuity-icon" data-icon="desk" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M4 20h16"></path><path d="M14.5 4.5l5 5L10 19H5v-5z"></path><path d="M12.5 6.5l5 5"></path></svg>
+              </div>
+              <div class="continuity-copy">
+                <div class="continuity-title-row">
+                  <h3>Writing Desk</h3>
+                  <span class="continuity-pill">New</span>
+                </div>
+                <p>Drafts, versions, and finished pieces</p>
+                <small>Read the companion's writing, leave notes, or edit a draft in your own editor.</small>
+              </div>
+              <div class="continuity-actions">
+                <button class="continuity-btn" type="button" data-continuity-action="browse-desk" title="Browse the writing desk">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
                   <span>Browse</span>
                 </button>
@@ -631,6 +651,28 @@
       <button id="journalLoadMoreBtn" class="memory-load-more hidden" type="button">Load More</button>
       <div class="modal-actions">
         <button id="journalCloseBtn" class="modal-btn ghost" type="button">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="deskDialog" class="modal-overlay hidden">
+    <div class="modal-card memories-card desk-card">
+      <div class="memories-modal-head">
+        <div>
+          <h2 class="modal-title">Writing Desk</h2>
+          <p id="deskSubtitle" class="modal-body">Drafts, versions, and finished pieces.</p>
+        </div>
+        <div id="deskViewTabs" class="memory-view-tabs" role="tablist" aria-label="Desk view">
+          <button class="active" type="button" data-desk-view="drafts">Desk</button>
+          <button type="button" data-desk-view="library">Library</button>
+          <button type="button" data-desk-view="archived">Archived</button>
+        </div>
+      </div>
+      <div id="deskNotice" class="notice-pill desk-notice">Select a draft to read it, leave a note, or edit it in your own editor.</div>
+      <div id="deskDetail" class="memory-detail hidden"></div>
+      <div id="deskBody" class="memories-body"></div>
+      <div class="modal-actions">
+        <button id="deskCloseBtn" class="modal-btn ghost" type="button">Close</button>
       </div>
     </div>
   </div>

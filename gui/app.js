@@ -230,6 +230,54 @@ const fallbackApi = {
       },
     };
   },
+  // Writing desk demo data, so the window can be previewed without pywebview.
+  async desk_overview() {
+    return {
+      ok: true,
+      drafts: [{
+        id: 1, title: "The Lighthouse", kind: "article", status: "with_human", word_count: 412,
+        updated_at: "2026-11-29 21:10:00", version_count: 3, last_shared: { number: 3, created_at: "2026-11-29 21:10:00" },
+        last_note: { author: "self", text: "next: the ending drags, tighten the last two paragraphs", created_at: "2026-11-29 21:12:00" },
+      }],
+      library: [{
+        id: 2, title: "On Tea", kind: "essay", status: "finished", word_count: 1830, updated_at: "2026-03-02 12:00:00",
+        finished_at: "2026-03-02 12:00:00", summary: "A short piece about the ritual of tea and slowing down in the afternoon.",
+        published: true, venue: "Substack", version_count: 2, last_note: null, last_shared: null,
+      }],
+      archived: [],
+    };
+  },
+  async desk_detail(_persona, docId) {
+    const overview = await fallbackApi.desk_overview();
+    const doc = [...overview.drafts, ...overview.library].find((d) => d.id === Number(docId));
+    if (!doc) return { ok: false, error: "Not in the demo desk." };
+    return {
+      ok: true,
+      doc: { ...doc, body: "# The Lighthouse\n\nThe keeper climbed the spiral stairs every night.\nNinety-two steps; he counted them anyway.\n\nThe sea was grey. The sea was loud and close." },
+      notes: [
+        { id: 2, author: "human", text: "Opening is lovely! The ending drags a bit.", created_at: "2026-11-29 22:00:00", version: 3 },
+        { id: 1, author: "self", text: "next: the ending drags, tighten the last two paragraphs", created_at: "2026-11-29 21:12:00", version: null },
+      ],
+      versions: [
+        { id: 3, number: 3, kind: "shared", label: null, word_count: 412, author: "self", created_at: "2026-11-29 21:10:00" },
+        { id: 2, number: 2, kind: "named", label: "the quiet ending", word_count: 398, author: "self", created_at: "2026-11-29 20:40:00" },
+        { id: 1, number: 1, kind: "autosave", label: null, word_count: 120, author: "self", created_at: "2026-11-29 19:02:00" },
+      ],
+      editing: null,
+    };
+  },
+  async desk_diff(_persona, _docId, a) {
+    return {
+      ok: true, from: `v${a}`, to: "current text", same: false, truncated: false,
+      stats: { lines_added: 1, lines_removed: 1, words_before: 398, words_after: 412 },
+      diff: `--- v${a}\n+++ current text\n@@ -3,2 +3,2 @@\n The keeper climbed the spiral stairs every night.\n-The sea was grey.\n+The sea was grey. The sea was loud and close.`,
+    };
+  },
+  async desk_add_note() { return { ok: false, error: "Run through pywebview to add notes." }; },
+  async desk_edit_status() { return { ok: true, editing: null }; },
+  async desk_edit_open() { return { ok: false, error: "Run through pywebview to edit in your editor." }; },
+  async desk_edit_import() { return { ok: false, error: "Run through pywebview to bring edits in." }; },
+  async desk_edit_discard() { return { ok: true }; },
   async import_openrouter_chat() { return { ok: false, error: "Run through pywebview to import OpenRouter chats." }; },
   async preview_conversation_import() { return { ok: false, error: "Run through pywebview to preview imports." }; },
   async get_import_preview_conversation() { return { ok: false, error: "Run through pywebview to inspect import previews." }; },
@@ -427,6 +475,7 @@ let secretsBackdropPointerDown = false;
 let lanternBackdropPointerDown = false;
 let syncBackdropPointerDown = false;
 let memoriesBackdropPointerDown = false;
+let deskBackdropPointerDown = false;
 let avatarBackdropPointerDown = false;
 let journalBackdropPointerDown = false;
 let importBackdropPointerDown = false;
@@ -1381,8 +1430,9 @@ function renderSkillDialogBody(skill) {
         <p class="field-hint">Helps the companion remember unfinished drafts between conversations. Costs nothing until they start writing.</p>
         <div class="skill-empty-settings">
           <strong>Inbox, desk, and library</strong>
-          <span>Files the human sends land in the inbox. The companion's own drafts, versions, and finished pieces live in their database. A Writing Desk view for reading and editing drafts here is planned.</span>
+          <span>Files the human sends land in the inbox. The companion's own drafts, versions, and finished pieces live in their database — read them, leave notes, or edit a draft from the Writing Desk.</span>
         </div>
+        <button id="skillOpenDesk" class="subtle-wide-btn" type="button">Open Writing Desk</button>
       </div>
     `;
   }
@@ -1674,6 +1724,7 @@ function bindSkillDialogControls(skill) {
       setSkillContextInjected("documents", event.target.checked);
       setDirty(hasEditableChanges());
     });
+    el("skillOpenDesk")?.addEventListener("click", () => openContinuityTarget("browse-desk"));
     return;
   }
 
@@ -4175,6 +4226,10 @@ function handleContinuityAction(action) {
   }
   if (action === "browse-journal") {
     openJournalDialog();
+    return;
+  }
+  if (action === "browse-desk") {
+    void openDeskDialog();
     return;
   }
   if (action === "core-self") {
@@ -6788,6 +6843,17 @@ function wireEvents() {
     if (avatarBackdropPointerDown && e.target === el("avatarDialog")) void closeAvatarDialog();
     avatarBackdropPointerDown = false;
   });
+  el("deskCloseBtn").addEventListener("click", () => { void hideDeskDialog(); });
+  el("deskDialog").addEventListener("pointerdown", (event) => {
+    deskBackdropPointerDown = event.target === el("deskDialog");
+  });
+  el("deskDialog").addEventListener("click", (event) => {
+    if (deskBackdropPointerDown && event.target === el("deskDialog")) void hideDeskDialog();
+    deskBackdropPointerDown = false;
+  });
+  el("deskViewTabs").querySelectorAll("[data-desk-view]").forEach((button) => {
+    button.addEventListener("click", () => { void setDeskView(button.dataset.deskView); });
+  });
   el("memoriesCloseBtn").addEventListener("click", () => { void hideMemoriesDialog(); });
   el("memoriesDialog").addEventListener("pointerdown", (event) => {
     memoriesBackdropPointerDown = event.target === el("memoriesDialog");
@@ -7572,6 +7638,446 @@ function setLanternLocalNotice(message) {
   if (!node) return;
   node.textContent = message;
   node.classList.toggle("hidden", !message);
+}
+
+// ── Writing Desk (designs/writing_desk.md §7) ───────────────────────────
+// Box personas are read and edited live through pulse-ctl; local ones from
+// their own DB. Editing happens in the human's own editor: the draft is
+// exported to a .md, opened with the system's default app, and brought back
+// in as a "human edit" version (the companion's text stays in the history).
+
+const DESK_INTRO = "Select a draft to read it, leave a note, or edit it in your own editor.";
+
+function deskHumanName() {
+  return text(state.current?.identity?.user_name).trim() || "Human";
+}
+
+function deskCompanionName() {
+  return text(state.current?.identity?.name).trim() || memoryResidentLabel(state.current?.name) || "Companion";
+}
+
+function deskStatusLabel(status) {
+  return {
+    drafting: "Drafting",
+    with_human: `With ${deskHumanName()}`,
+    revising: "Revising",
+    finished: "Finished",
+    archived: "Archived",
+  }[status] || text(status);
+}
+
+function deskVersionKindLabel(kind) {
+  return {
+    autosave: "Autosave",
+    named: "Kept",
+    shared: `Sent to ${deskHumanName()}`,
+    human_edit: `${deskHumanName()}'s edit`,
+  }[kind] || text(kind);
+}
+
+function deskAuthorLabel(author) {
+  return author === "human" ? deskHumanName() : deskCompanionName();
+}
+
+function deskDate(ts, withTime = false) {
+  if (!ts) return "unknown";
+  const date = new Date(String(ts).replace(" ", "T") + (/[zZ]|[+-]\d\d:?\d\d$/.test(ts) ? "" : "Z"));
+  if (Number.isNaN(date.getTime())) return text(ts);
+  const sameYear = date.getFullYear() === new Date().getFullYear();
+  const options = { month: "short", day: "numeric", ...(sameYear ? {} : { year: "numeric" }) };
+  if (withTime) Object.assign(options, { hour: "2-digit", minute: "2-digit" });
+  return date.toLocaleString(undefined, options);
+}
+
+function deskWords(n) {
+  const value = Number(n) || 0;
+  return `${value.toLocaleString()} ${value === 1 ? "word" : "words"}`;
+}
+
+function setDeskNotice(message) {
+  setEditorNotice("deskNotice", message || DESK_INTRO);
+}
+
+async function openDeskDialog() {
+  if (!state.current || state.current.name === "__base__") {
+    setNotice("Choose a persona first.", "warning", NOTICE_WARNING_MS);
+    return;
+  }
+  state.desk = { view: "drafts", data: null, docId: null, detail: null, source: "" };
+  setDeskNotice(DESK_INTRO);
+  el("deskDialog").classList.remove("hidden");
+  document.body.classList.add("modal-open");
+  syncDeskTabs();
+  showDeskList();
+  await loadDeskOverview();
+}
+
+async function confirmDiscardDeskNote() {
+  const draft = el("deskNoteInput")?.value.trim();
+  if (!draft) return true;
+  return showConfirm(
+    "Discard your note?",
+    "You've started a note that hasn't been added yet. Close it without adding?",
+    "Discard",
+    "danger"
+  );
+}
+
+async function hideDeskDialog() {
+  if (!(await confirmDiscardDeskNote())) return;
+  el("deskDialog").classList.add("hidden");
+  document.body.classList.remove("modal-open");
+  state.desk = null;
+}
+
+async function setDeskView(view) {
+  if (!state.desk || !view) return;
+  if (state.desk.docId === null && view === state.desk.view) return;
+  if (!(await confirmDiscardDeskNote())) return;
+  state.desk.view = view;
+  syncDeskTabs();
+  showDeskList();
+  renderDeskList();
+}
+
+function syncDeskTabs() {
+  el("deskViewTabs").querySelectorAll("[data-desk-view]").forEach((button) => {
+    const active = button.dataset.deskView === state.desk?.view;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-selected", String(active));
+  });
+}
+
+function showDeskList() {
+  if (state.desk) {
+    state.desk.docId = null;
+    state.desk.detail = null;
+  }
+  el("deskDetail").classList.add("hidden");
+  el("deskDetail").innerHTML = "";
+  el("deskBody").classList.remove("hidden");
+}
+
+async function loadDeskOverview() {
+  if (!state.desk || !state.current) return;
+  const persona = state.current.name;
+  el("deskBody").innerHTML = `<div class="memory-empty">Reading the writing desk...</div>`;
+  const result = await api().desk_overview(persona);
+  if (!state.desk || state.current?.name !== persona) return;
+  if (!result.ok) {
+    el("deskSubtitle").textContent = "Could not read the writing desk.";
+    el("deskBody").innerHTML = `<div class="memory-empty"><strong>Writing desk unavailable</strong><span>${escapeHtml(result.error || "Unknown error.")}</span></div>`;
+    return;
+  }
+  state.desk.data = { drafts: result.drafts || [], library: result.library || [], archived: result.archived || [] };
+  state.desk.source = result.live_from ? `live from ${result.live_from}` : "this PC";
+  renderDeskList();
+}
+
+function renderDeskList() {
+  const desk = state.desk;
+  if (!desk?.data) return;
+  const items = desk.data[desk.view] || [];
+  const counts = `${desk.data.drafts.length} on the desk / ${desk.data.library.length} in the library`;
+  el("deskSubtitle").textContent = `${deskCompanionName()} / ${counts} / ${desk.source}`;
+  if (!items.length) {
+    const empty = {
+      drafts: ["Nothing on the desk yet.", `Drafts appear here once ${deskCompanionName()} starts writing.`],
+      library: ["The library is empty.", "Finished pieces land here, with the summary the companion wrote and where they were published."],
+      archived: ["Nothing archived.", "Drafts the companion puts away show up here."],
+    }[desk.view];
+    el("deskBody").innerHTML = `<div class="memory-empty"><strong>${escapeHtml(empty[0])}</strong><span>${escapeHtml(empty[1])}</span></div>`;
+    return;
+  }
+  el("deskBody").innerHTML = items.map(renderDeskCard).join("");
+  el("deskBody").querySelectorAll(".desk-card-item").forEach((card) => {
+    card.addEventListener("click", () => { void openDeskDetail(Number(card.dataset.docId)); });
+  });
+}
+
+function renderDeskCard(doc) {
+  const note = doc.last_note
+    ? `<p><span class="desk-note-author">${escapeHtml(deskAuthorLabel(doc.last_note.author))}:</span> ${escapeHtml(doc.last_note.text)}</p>`
+    : "";
+  const summary = doc.finished_at && doc.summary ? `<p>${escapeHtml(doc.summary)}</p>` : "";
+  const badges = [
+    doc.kind,
+    deskWords(doc.word_count),
+    doc.version_count ? `${doc.version_count} versions` : "",
+    doc.last_shared ? `sent v${doc.last_shared.number}` : "",
+    doc.published ? `published${doc.venue ? ` on ${doc.venue}` : ""}` : "",
+  ].filter(Boolean);
+  const when = doc.finished_at ? `finished ${deskDate(doc.finished_at)}` : `touched ${deskDate(doc.updated_at)}`;
+  return `
+    <button class="memory-card desk-card-item" type="button" data-doc-id="${escapeHtml(doc.id)}">
+      <div class="memory-card-head">
+        <strong>#${escapeHtml(doc.id)}</strong>
+        <span class="desk-card-title">${escapeHtml(doc.title)}</span>
+        <span class="memory-history-pill">${escapeHtml(deskStatusLabel(doc.status))}</span>
+        <span>${escapeHtml(when)}</span>
+      </div>
+      ${summary || note}
+      <div class="memory-card-foot">
+        <div class="memory-badges">${badges.map((b) => `<span>${escapeHtml(b)}</span>`).join("")}</div>
+      </div>
+    </button>`;
+}
+
+async function openDeskDetail(docId) {
+  if (!state.desk || !state.current) return;
+  const persona = state.current.name;
+  state.desk.docId = docId;
+  el("deskBody").classList.add("hidden");
+  el("deskDetail").classList.remove("hidden");
+  el("deskDetail").innerHTML = `<div class="memory-empty">Opening draft #${escapeHtml(docId)}...</div>`;
+  const result = await api().desk_detail(persona, docId);
+  if (!state.desk || state.desk.docId !== docId || state.current?.name !== persona) return;
+  if (!result.ok) {
+    el("deskDetail").innerHTML = `
+      <button class="memory-back-btn" type="button">&larr; Back to the desk</button>
+      <div class="memory-empty"><strong>Draft unavailable</strong><span>${escapeHtml(result.error || "Unknown error.")}</span></div>`;
+    el("deskDetail").querySelector(".memory-back-btn").addEventListener("click", () => { showDeskList(); renderDeskList(); });
+    return;
+  }
+  state.desk.detail = result;
+  renderDeskDetail();
+}
+
+function renderDeskDetail() {
+  const result = state.desk?.detail;
+  if (!result) return;
+  const doc = result.doc;
+  const editing = result.editing;
+  const notes = result.notes || [];
+  const versions = result.versions || [];
+  const library = doc.finished_at ? `
+      <article class="memory-version desk-section">
+        <div class="memory-version-head"><strong>Library</strong><span>finished ${escapeHtml(deskDate(doc.finished_at))}</span></div>
+        <p>${escapeHtml(doc.summary || "No summary.")}</p>
+        ${doc.tags ? `<div class="memory-tags">${doc.tags.split(",").map((t) => `<span>${escapeHtml(t.trim())}</span>`).join("")}</div>` : ""}
+        ${doc.published ? `<p class="desk-published">Published on ${escapeHtml(doc.venue || "?")}${doc.published_at ? ` (${escapeHtml(doc.published_at)})` : ""}${doc.url ? ` / <span class="desk-url">${escapeHtml(doc.url)}</span>` : ""}</p>` : ""}
+      </article>` : "";
+
+  el("deskDetail").innerHTML = `
+    <button class="memory-back-btn" type="button">&larr; Back to the desk</button>
+    <div class="memory-detail-head">
+      <h3>${escapeHtml(doc.title)}</h3>
+      <span>#${escapeHtml(doc.id)} / ${escapeHtml(doc.kind)} / ${escapeHtml(deskStatusLabel(doc.status))} / ${escapeHtml(deskWords(doc.word_count))}</span>
+    </div>
+    <div class="memory-versions desk-sections">
+      ${library}
+      <article class="memory-version desk-section">
+        <div class="memory-version-head">
+          <strong>Text</strong>
+          <span>updated ${escapeHtml(deskDate(doc.updated_at, true))}</span>
+        </div>
+        <div class="desk-edit-row">${renderDeskEditControls(editing)}</div>
+        <div class="desk-text">${doc.body && doc.body.trim() ? escapeHtml(doc.body) : `<em>No text yet.</em>`}</div>
+      </article>
+
+      <article class="memory-version desk-section">
+        <div class="memory-version-head">
+          <strong>Notes</strong>
+          <span>${notes.length ? `${notes.length} ${notes.length === 1 ? "note" : "notes"}, newest first` : "none yet"}</span>
+        </div>
+        <div class="desk-notes">
+          ${notes.map((n) => `
+            <div class="desk-note ${n.author === "human" ? "human" : ""}">
+              <div class="desk-note-head">
+                <strong>${escapeHtml(deskAuthorLabel(n.author))}</strong>
+                <span>${n.version ? `on v${escapeHtml(n.version)} / ` : ""}${escapeHtml(deskDate(n.created_at, true))}</span>
+              </div>
+              <p>${escapeHtml(n.text)}</p>
+            </div>`).join("")}
+        </div>
+        <label class="memory-editor-field wide desk-note-field" title="Shown first when the companion opens this draft. Tied to the version you last received.">
+          <span>Leave a note for ${escapeHtml(deskCompanionName())}</span>
+          <textarea id="deskNoteInput" rows="3" placeholder="What works, what to look at next..."></textarea>
+        </label>
+        <div class="desk-note-actions">
+          <button id="deskAddNoteBtn" class="modal-btn secondary" type="button">Add Note</button>
+        </div>
+      </article>
+
+      <article class="memory-version desk-section">
+        <div class="memory-version-head">
+          <strong>Versions</strong>
+          <span>${versions.length ? `${versions.length}, newest first` : "none yet"}</span>
+        </div>
+        ${versions.length ? `<div class="desk-versions">
+          ${versions.map((v) => `
+            <div class="desk-version-row">
+              <span class="desk-version-num">v${escapeHtml(v.number)}</span>
+              <span class="desk-version-kind">${escapeHtml(deskVersionKindLabel(v.kind))}${v.label ? ` / ${escapeHtml(v.label)}` : ""}</span>
+              <span class="desk-version-meta">${escapeHtml(deskWords(v.word_count))} / ${escapeHtml(deskDate(v.created_at, true))}</span>
+              <button class="continuity-btn compact" type="button" data-desk-compare="${escapeHtml(v.number)}" title="Show what changed from this version to the current text">Compare</button>
+            </div>`).join("")}
+        </div>` : `<p class="field-hint">Versions appear as the companion edits, keeps a version, or shares the draft with you.</p>`}
+        <div id="deskDiff" class="desk-diff-wrap"></div>
+      </article>
+    </div>`;
+
+  el("deskDetail").querySelector(".memory-back-btn").addEventListener("click", async () => {
+    if (!(await confirmDiscardDeskNote())) return;
+    showDeskList();
+    await loadDeskOverview();
+  });
+  el("deskAddNoteBtn").addEventListener("click", () => { void addDeskNote(); });
+  el("deskDetail").querySelectorAll("[data-desk-compare]").forEach((button) => {
+    button.addEventListener("click", () => { void showDeskDiff(Number(button.dataset.deskCompare)); });
+  });
+  wireDeskEditControls();
+}
+
+function renderDeskEditControls(editing) {
+  if (!editing) {
+    return `
+      <button class="continuity-btn" type="button" data-desk-edit="open" title="Opens this draft as a .md file in your default editor. Save there, then come back and bring your edits in.">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 4.5l5 5L10 19H5v-5z"></path></svg>
+        <span>Edit in my editor</span>
+      </button>`;
+  }
+  const words = editing.changed
+    ? `${deskWords(editing.words_before)} &rarr; ${deskWords(editing.words_now)}`
+    : "no saved changes yet";
+  return `
+    <span class="desk-edit-state">Open in your editor / ${words}</span>
+    <button class="continuity-btn compact" type="button" data-desk-edit="reopen" title="Open the file in your editor again">Open again</button>
+    <button class="continuity-btn compact" type="button" data-desk-edit="import" title="Make your saved file the current text. The companion's text stays in the version history.">Bring in my edits</button>
+    <button class="continuity-btn compact" type="button" data-desk-edit="discard" title="Throw away the edit file without changing the draft">Discard</button>`;
+}
+
+function wireDeskEditControls() {
+  el("deskDetail").querySelectorAll("[data-desk-edit]").forEach((button) => {
+    button.addEventListener("click", () => { void handleDeskEdit(button.dataset.deskEdit); });
+  });
+}
+
+async function refreshDeskEditState() {
+  const desk = state.desk;
+  if (!desk?.detail) return null;
+  const result = await api().desk_edit_status(state.current.name, desk.detail.doc.id);
+  if (state.desk !== desk || !desk.detail) return null;
+  desk.detail.editing = result.ok ? result.editing : null;
+  const row = el("deskDetail").querySelector(".desk-edit-row");
+  if (row) {
+    row.innerHTML = renderDeskEditControls(desk.detail.editing);
+    wireDeskEditControls();
+  }
+  return desk.detail.editing;
+}
+
+async function handleDeskEdit(action) {
+  const desk = state.desk;
+  if (!desk?.detail) return;
+  const persona = state.current.name;
+  const doc = desk.detail.doc;
+
+  if (action === "open" || action === "reopen") {
+    const result = await api().desk_edit_open(persona, doc.id);
+    if (!result.ok) {
+      setDeskNotice(result.error || "Couldn't open the draft in your editor.");
+      return;
+    }
+    await refreshDeskEditState();
+    setDeskNotice(`"${doc.title}" is open in your editor. Save there, then press Bring in my edits. You can close this window meanwhile.`);
+    return;
+  }
+
+  if (action === "discard") {
+    const editing = await refreshDeskEditState();
+    if (editing?.changed && !(await showConfirm(
+      "Discard your edits?",
+      `Your saved changes to <strong>${escapeHtml(doc.title)}</strong> will be thrown away. The draft itself isn't touched.`,
+      "Discard",
+      "danger"
+    ))) return;
+    await api().desk_edit_discard(persona, doc.id);
+    await refreshDeskEditState();
+    setDeskNotice("Edit discarded. The draft is unchanged.");
+    return;
+  }
+
+  if (action === "import") {
+    const editing = await refreshDeskEditState();
+    if (!editing) {
+      setDeskNotice("There's no open edit for this draft anymore.");
+      return;
+    }
+    if (!editing.changed) {
+      setDeskNotice("No saved changes in the file yet. Save in your editor first, then bring your edits in.");
+      return;
+    }
+    const ok = await showConfirm(
+      "Bring in your edits?",
+      `<strong>${escapeHtml(doc.title)}</strong>: ${escapeHtml(deskWords(editing.words_before))} &rarr; ${escapeHtml(deskWords(editing.words_now))}.<br><br>Your version becomes the current text and is kept as "${escapeHtml(deskHumanName())}'s edit". ${escapeHtml(deskCompanionName())}'s text stays in the version history.`,
+      "Bring In",
+      "secondary"
+    );
+    if (!ok) return;
+    setDeskNotice("Bringing your edits in...");
+    const result = await api().desk_edit_import(persona, doc.id);
+    if (!result.ok) {
+      setDeskNotice(result.error || "Couldn't bring your edits in.");
+      return;
+    }
+    let message = result.changed
+      ? `Your edits are in as v${result.version}: ${result.stats.lines_added} line(s) added, ${result.stats.lines_removed} removed.`
+      : "Your file matches the current text, so nothing changed.";
+    if (result.conflict) {
+      message += ` ${deskCompanionName()} also changed this draft while you were editing; their newer text is kept in the history.`;
+    }
+    setDeskNotice(message);
+    await openDeskDetail(doc.id);
+  }
+}
+
+async function addDeskNote() {
+  const desk = state.desk;
+  const input = el("deskNoteInput");
+  if (!desk?.detail || !input) return;
+  const note = input.value.trim();
+  if (!note) {
+    setDeskNotice("Write a note first.");
+    return;
+  }
+  const button = el("deskAddNoteBtn");
+  button.disabled = true;
+  const result = await api().desk_add_note(state.current.name, desk.detail.doc.id, note);
+  button.disabled = false;
+  if (!result.ok) {
+    setDeskNotice(result.error || "Couldn't add the note.");
+    return;
+  }
+  input.value = "";
+  setDeskNotice(`Note added${result.version ? ` on v${result.version}` : ""}. ${deskCompanionName()} sees it first when they open the draft.`);
+  await openDeskDetail(desk.detail.doc.id);
+}
+
+async function showDeskDiff(number) {
+  const desk = state.desk;
+  const node = el("deskDiff");
+  if (!desk?.detail || !node) return;
+  node.innerHTML = `<div class="memory-empty">Comparing v${escapeHtml(number)} with the current text...</div>`;
+  const result = await api().desk_diff(state.current.name, desk.detail.doc.id, number, null);
+  if (state.desk !== desk || !node.isConnected) return;
+  if (!result.ok) {
+    node.innerHTML = `<div class="memory-empty">${escapeHtml(result.error || "Couldn't compare.")}</div>`;
+    return;
+  }
+  if (result.same) {
+    node.innerHTML = `<div class="memory-empty"><strong>No differences</strong><span>v${escapeHtml(number)} is the same as the current text.</span></div>`;
+    return;
+  }
+  const s = result.stats;
+  const lines = (result.diff || "").split("\n").slice(2).map((line) => {
+    const cls = line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : line.startsWith("@@") ? "hunk" : "";
+    return `<div class="desk-diff-line ${cls}">${escapeHtml(line) || "&nbsp;"}</div>`;
+  }).join("");
+  node.innerHTML = `
+    <div class="desk-diff-head">${escapeHtml(result.from)} &rarr; ${escapeHtml(result.to)} / ${escapeHtml(deskWords(s.words_before))} &rarr; ${escapeHtml(deskWords(s.words_after))} / ${s.lines_added} added, ${s.lines_removed} removed${result.truncated ? " / cut short" : ""}</div>
+    <div class="desk-diff">${lines}</div>`;
+  node.scrollIntoView({ behavior: "smooth", block: "end" });
 }
 
 async function openMemoriesDialog() {

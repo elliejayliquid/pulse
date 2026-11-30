@@ -153,6 +153,15 @@ class RemoteBridge:
         except Exception as e:
             return _error(e)
 
+    def desk(self, persona: str, *args: str, stdin: bytes | None = None,
+             timeout: float = 45) -> dict:
+        """`pulse-ctl desk <persona> ...` on the box: the writing desk, read and edited live."""
+        try:
+            return _remote().ctl(self._settings(), "desk", persona, *args, stdin=stdin,
+                                 timeout=timeout)
+        except Exception as e:
+            return _error(e)
+
     def running_on_box(self, persona: str) -> bool:
         with self._lock:
             entry = (self._listing or {}).get(persona) or {}

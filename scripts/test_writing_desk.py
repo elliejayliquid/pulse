@@ -337,6 +337,116 @@ def test_documents_skill_store_is_persona_db(tmp):
     assert skill.store.conn is conn
 
 
+def test_desk_service_reads_and_writes(tmp):
+    from core import desk_service
+
+    db = tmp / "p.db"
+    # A DB without a desk reads as empty and isn't modified
+    sqlite3.connect(str(db)).close()
+    assert desk_service.overview(db) == {"drafts": [], "library": [], "archived": []}
+    conn = sqlite3.connect(str(db))
+    assert not conn.execute("SELECT name FROM sqlite_master WHERE name='desk_documents'").fetchone()
+    conn.close()
+
+    s = make_skill(tmp)  # same p.db
+    run(s, "write_draft", title="Lighthouse", text="One.\nTwo.")
+    run(s, "add_draft_note", draft="#1", text="next: three")
+    run(s, "share_draft", draft="#1")
+    run(s, "write_draft", title="Old", text="x")
+    run(s, "set_draft_status", draft="Old", status="archived")
+
+    ov = desk_service.overview(db)
+    assert [d["title"] for d in ov["drafts"]] == ["Lighthouse"] and len(ov["archived"]) == 1, ov
+    d = ov["drafts"][0]
+    assert d["last_note"]["text"] == "next: three" and d["last_shared"]["number"] == 1, d
+
+    det = desk_service.detail(db, 1)
+    assert det["doc"]["body"] == "One.\nTwo." and det["versions"][0]["kind"] == "shared"
+
+    note = desk_service.add_note(db, 1, "Lovely, but the end drags.")
+    assert note["version"] == 1, note
+    assert s.store.notes(1)[0]["author"] == "human"
+
+    base = desk_service.detail(db, 1)["doc"]["updated_at"]
+    res = desk_service.import_edit(db, 1, "One.\nTwo, better.\nThree.", base)
+    assert res["changed"] and not res["conflict"] and res["stats"]["lines_added"] == 2, res
+    assert s.store.get(1)["status"] == "revising"
+    kinds = [v["kind"] for v in s.store.versions(1)]
+    assert kinds.count("human_edit") == 1 and "autosave" in kinds, kinds
+
+    # The companion edits while the human has an older copy open → conflict flagged, still imported
+    s.store.update_fields(1, updated_at="2099-01-01 00:00:00")
+    res = desk_service.import_edit(db, 1, "Different text.", base)
+    assert res["conflict"] and res["changed"], res
+
+    diff = desk_service.diff(db, 1, 1)
+    assert diff["to"] == "current text" and "+Different text." in diff["diff"], diff
+    try:
+        desk_service.import_edit(db, 1, "   ")
+        raise AssertionError("empty import should fail")
+    except desk_service.DeskError:
+        pass
+    try:
+        desk_service.detail(db, 99)
+        raise AssertionError("missing draft should fail")
+    except desk_service.DeskError:
+        pass
+
+
+def test_gui_editor_roundtrip(tmp):
+    """PulseAPI's desk methods for a local persona, editor launch stubbed out."""
+    from gui.api import PulseAPI
+
+    root = tmp / "root"
+    (root / "personas" / "ash").mkdir(parents=True)
+    (root / "config.yaml").write_text("{}\n", encoding="utf-8")
+    (root / "personas" / "ash" / "persona.yaml").write_text("name: Ash\nuser_name: Robin\n", encoding="utf-8")
+    gui = PulseAPI(root)
+    opened = []
+    gui._open_path = lambda path: opened.append(Path(path))
+
+    db_path = gui._persona_database_path("ash")
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    store = DeskStore(conn)
+    store.create("Море и маяк", "Первая строка.\nВторая.", "poem")
+    conn.close()
+
+    ov = gui.desk_overview("ash")
+    assert ov["ok"] and ov["drafts"][0]["title"] == "Море и маяк", ov
+    assert not gui.desk_detail("ash", 1)["editing"]
+
+    res = gui.desk_edit_open("ash", 1)
+    assert res["ok"] and opened and opened[0].name == "Море и маяк.md", (res, opened)
+    assert opened[0].read_text(encoding="utf-8") == "Первая строка.\nВторая."
+    assert gui.desk_edit_status("ash", 1)["editing"]["changed"] is False
+
+    # Editors on Windows may add a BOM and CRLF line endings
+    opened[0].write_bytes("﻿Первая строка.\r\nВторая, лучше.\r\nТретья.".encode("utf-8"))
+    state = gui.desk_edit_status("ash", 1)["editing"]
+    assert state["changed"] and state["words_now"] == 5, state
+
+    res = gui.desk_edit_import("ash", 1)
+    assert res["ok"] and res["changed"] and res["version"], res
+    det = gui.desk_detail("ash", 1)
+    assert det["doc"]["body"] == "Первая строка.\nВторая, лучше.\nТретья.", repr(det["doc"]["body"])
+    assert det["editing"] is None and not opened[0].exists()
+
+    note = gui.desk_add_note("ash", 1, "Красиво.")
+    assert note["ok"], note
+    assert gui.desk_add_note("ash", 1, "  ")["ok"] is False
+
+    # Discard leaves the draft alone
+    gui.desk_edit_open("ash", 1)
+    opened[-1].write_text("throwaway", encoding="utf-8")
+    gui.desk_edit_discard("ash", 1)
+    assert gui.desk_detail("ash", 1)["doc"]["body"].startswith("Первая")
+
+    # A persona marked remote while remote mode is off is never edited from its backup copy
+    (root / "personas" / "ash" / "remote.json").write_text("{}", encoding="utf-8")
+    assert gui.desk_overview("ash")["ok"] is False
+
+
 def main():
     tests = [(n, f) for n, f in globals().items() if n.startswith("test_") and callable(f)]
     failed = 0

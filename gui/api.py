@@ -3367,6 +3367,157 @@ class PulseAPI:
     def remote_pull_backup(self, persona: str) -> dict:
         return self._require_remote(persona) or self.remote.pull_backup(persona)
 
+    # Writing desk (designs/writing_desk.md §7). Box personas are read and
+    # edited live through `pulse-ctl desk`; local ones straight from their DB.
+
+    def _desk_call(self, persona: str, op: str, *args: Any, text: str | None = None) -> dict:
+        from core import desk_service
+
+        if not persona or persona == "__base__":
+            return {"ok": False, "error": "Choose a persona first."}
+        if not (self.personas_dir / persona).is_dir():
+            return {"ok": False, "error": f"Persona not found: {persona}"}
+        if self.remote.is_remote(persona):
+            stdin = text.encode("utf-8") if text is not None else None
+            result = self.remote.desk(persona, op, *[str(a) for a in args], stdin=stdin)
+            if result.get("ok"):
+                result["live_from"] = self.remote.host() or "the box"
+            return result
+        if (self.personas_dir / persona / "remote.json").is_file():
+            # Marked remote but remote mode is off on this PC: never edit the backup copy.
+            return {"ok": False, "error": f"{persona} lives on the box, and remote mode isn't set up on this PC."}
+        db_path = self._persona_database_path(persona)
+        try:
+            if op == "overview":
+                result = desk_service.overview(db_path)
+            elif op == "detail":
+                result = desk_service.detail(db_path, int(args[0]))
+            elif op == "diff":
+                b = int(args[2]) if len(args) > 2 and args[2] not in (None, "") else None
+                result = desk_service.diff(db_path, int(args[0]), int(args[1]), b)
+            elif op == "version":
+                result = desk_service.version_text(db_path, int(args[0]), int(args[1]))
+            elif op == "note":
+                result = desk_service.add_note(db_path, int(args[0]), text or "")
+            elif op == "import":
+                result = desk_service.import_edit(db_path, int(args[0]), text or "",
+                                                  str(args[1]) if len(args) > 1 else "")
+            else:
+                return {"ok": False, "error": f"Unknown desk operation: {op}"}
+        except desk_service.DeskError as e:
+            return {"ok": False, "error": str(e)}
+        except (sqlite3.Error, OSError, ValueError) as e:
+            return {"ok": False, "error": f"Could not read the writing desk: {e}"}
+        return {"ok": True, **result}
+
+    def desk_overview(self, persona: str) -> dict:
+        return self._desk_call(persona, "overview")
+
+    def desk_detail(self, persona: str, doc_id: int) -> dict:
+        result = self._desk_call(persona, "detail", int(doc_id))
+        if result.get("ok"):
+            result["editing"] = self._desk_edit_state(persona, int(doc_id))
+        return result
+
+    def desk_diff(self, persona: str, doc_id: int, a: int, b: int | None = None) -> dict:
+        return self._desk_call(persona, "diff", int(doc_id), int(a), "" if b in (None, "") else int(b))
+
+    def desk_version(self, persona: str, doc_id: int, number: int) -> dict:
+        return self._desk_call(persona, "version", int(doc_id), int(number))
+
+    def desk_add_note(self, persona: str, doc_id: int, text: str) -> dict:
+        if not isinstance(text, str) or not text.strip():
+            return {"ok": False, "error": "The note is empty."}
+        return self._desk_call(persona, "note", int(doc_id), text=text)
+
+    # "Edit in my editor": export to a .md under gui_data, open it with the
+    # system's default app, and bring the saved file back in on request.
+
+    def _desk_edit_dir(self, persona: str, doc_id: int) -> Path:
+        safe = re.sub(r"[^A-Za-z0-9_-]+", "_", persona)
+        return self.root / "gui_data" / "desk_edits" / safe / str(int(doc_id))
+
+    def _desk_edit_meta(self, persona: str, doc_id: int) -> dict | None:
+        meta_path = self._desk_edit_dir(persona, doc_id) / "edit.json"
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        path = Path(meta.get("path", ""))
+        return meta if path.is_file() else None
+
+    def _desk_edit_state(self, persona: str, doc_id: int) -> dict | None:
+        meta = self._desk_edit_meta(persona, doc_id)
+        if not meta:
+            return None
+        path = Path(meta["path"])
+        try:
+            current = path.read_text(encoding="utf-8-sig")
+        except OSError:
+            return None
+        from core.desk import word_count
+        return {
+            "path": str(path),
+            "opened_at": meta.get("opened_at"),
+            "changed": hashlib.sha256(current.encode("utf-8")).hexdigest() != meta.get("base_sha"),
+            "words_before": meta.get("base_words", 0),
+            "words_now": word_count(current),
+        }
+
+    def desk_edit_open(self, persona: str, doc_id: int) -> dict:
+        doc_id = int(doc_id)
+        existing = self._desk_edit_meta(persona, doc_id)
+        if existing:
+            self._open_path(Path(existing["path"]))
+            return {"ok": True, "reopened": True, "editing": self._desk_edit_state(persona, doc_id)}
+        detail = self._desk_call(persona, "detail", doc_id)
+        if not detail.get("ok"):
+            return detail
+        doc = detail["doc"]
+        body = doc.get("body") or ""
+        folder = self._desk_edit_dir(persona, doc_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", doc.get("title") or "draft").strip(". ")[:80] or "draft"
+        path = folder / f"{stem}.md"
+        path.write_text(body, encoding="utf-8", newline="\n")
+        from core.desk import word_count
+        meta = {
+            "persona": persona,
+            "doc_id": doc_id,
+            "path": str(path),
+            "base_updated_at": doc.get("updated_at", ""),
+            "base_sha": hashlib.sha256(body.encode("utf-8")).hexdigest(),
+            "base_words": word_count(body),
+            "opened_at": datetime.now(timezone.utc).isoformat(),
+        }
+        (folder / "edit.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        try:
+            self._open_path(path)
+        except OSError as e:
+            return {"ok": False, "error": f"Saved the draft to {path}, but couldn't open an editor: {e}"}
+        return {"ok": True, "editing": self._desk_edit_state(persona, doc_id)}
+
+    def desk_edit_status(self, persona: str, doc_id: int) -> dict:
+        return {"ok": True, "editing": self._desk_edit_state(persona, int(doc_id))}
+
+    def desk_edit_import(self, persona: str, doc_id: int) -> dict:
+        doc_id = int(doc_id)
+        meta = self._desk_edit_meta(persona, doc_id)
+        if not meta:
+            return {"ok": False, "error": "There's no open edit for this draft."}
+        try:
+            text = Path(meta["path"]).read_text(encoding="utf-8-sig")
+        except OSError as e:
+            return {"ok": False, "error": f"Couldn't read the edited file: {e}"}
+        result = self._desk_call(persona, "import", doc_id, meta.get("base_updated_at", ""), text=text)
+        if result.get("ok"):
+            shutil.rmtree(self._desk_edit_dir(persona, doc_id), ignore_errors=True)
+        return result
+
+    def desk_edit_discard(self, persona: str, doc_id: int) -> dict:
+        shutil.rmtree(self._desk_edit_dir(persona, int(doc_id)), ignore_errors=True)
+        return {"ok": True}
+
     # Shell helpers
 
     def check_close_request(self) -> list[str] | None:
