@@ -166,6 +166,7 @@ const fallbackApi = {
         { name: "lor", label: "Lor", icon: "LR", enabled: true },
         { name: "memory", label: "Memory", icon: "ME", enabled: true },
         { name: "tts", label: "Tts", icon: "TT", enabled: true },
+        { name: "documents", label: "Documents", icon: "DO", enabled: true },
       ],
       channels: [
         { name: "lor", label: "Lor", enabled: true },
@@ -1370,6 +1371,22 @@ function renderSkillDialogBody(skill) {
     `;
   }
 
+  if (skill?.name === "documents") {
+    return `
+      <div class="skill-setting-stack">
+        <label class="check-row skill-setting-check" title="Shows the companion a short line about the drafts on their writing desk (what's in progress, what's with the human) and how many finished pieces are in their library. Adds nothing while the desk is empty. Save from the main footer; takes effect after restart.">
+          <span>Inject writing desk into context</span>
+          <input id="skillDocumentsContextInject" type="checkbox" ${skillContextInjected("documents") ? "checked" : ""}>
+        </label>
+        <p class="field-hint">Helps the companion remember unfinished drafts between conversations. Costs nothing until they start writing.</p>
+        <div class="skill-empty-settings">
+          <strong>Inbox, desk, and library</strong>
+          <span>Files the human sends land in the inbox. The companion's own drafts, versions, and finished pieces live in their database. A Writing Desk view for reading and editing drafts here is planned.</span>
+        </div>
+      </div>
+    `;
+  }
+
   if (skill?.name !== "lor") {
     return `
       <div class="skill-empty-settings">
@@ -1647,6 +1664,14 @@ function bindSkillDialogControls(skill) {
     el("skillDevTickMaxRounds")?.addEventListener("input", (event) => {
       const raw = event.target.value;
       setDevTickField("max_rounds", raw === "" ? "" : Number(raw));
+      setDirty(hasEditableChanges());
+    });
+    return;
+  }
+
+  if (skill?.name === "documents") {
+    el("skillDocumentsContextInject")?.addEventListener("change", (event) => {
+      setSkillContextInjected("documents", event.target.checked);
       setDirty(hasEditableChanges());
     });
     return;
