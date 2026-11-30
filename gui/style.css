@@ -4325,6 +4325,20 @@ textarea {
 
 /* ── Writing Desk ─────────────────────────────────────────── */
 
+/* pywebview disables text selection on <body> (text_select=False keeps the
+   app from feeling like a web page). Readable content opts back in so it can
+   be highlighted and copied — see STYLE_GUIDE.md §12. */
+.desk-text,
+.desk-note p,
+.desk-section > p,
+.desk-diff,
+.desk-diff-head,
+.desk-detail-title {
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: text;
+}
+
 /* Longest notice is two lines; reserve it so status changes don't nudge the body. */
 .desk-notice {
   min-height: 56px;

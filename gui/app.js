@@ -7872,7 +7872,7 @@ function renderDeskDetail() {
   el("deskDetail").innerHTML = `
     <button class="memory-back-btn" type="button">&larr; Back to the desk</button>
     <div class="memory-detail-head">
-      <h3>${escapeHtml(doc.title)}</h3>
+      <h3 class="desk-detail-title">${escapeHtml(doc.title)}</h3>
       <span>#${escapeHtml(doc.id)} / ${escapeHtml(doc.kind)} / ${escapeHtml(deskStatusLabel(doc.status))} / ${escapeHtml(deskWords(doc.word_count))}</span>
     </div>
     <div class="memory-versions desk-sections">
