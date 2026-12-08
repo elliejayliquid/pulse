@@ -19,6 +19,10 @@ class WebSearchSkill(BaseSkill):
     search_examples = ["search the web", "look up latest", "fetch this URL"]
     aliases = ["web", "internet", "search online", "look up", "latest", "news", "research"]
     categories = ["research", "web"]
+    # Resident, not behind tool discovery: a tool out of reach loses to
+    # narrating "*reading*" in roleplay voice. ~325 tokens, cached with
+    # the rest of the tool block. image_search stays on-demand.
+    always_tools = ["web_search", "fetch_url"]
 
     def __init__(self, config: dict):
         super().__init__(config)
@@ -58,9 +62,11 @@ class WebSearchSkill(BaseSkill):
                 "function": {
                     "name": "image_search",
                     "description": (
-                        "Search for images using DuckDuckGo. Returns image URLs that will be "
-                        "displayed inline in the chat. Use when your human asks to find or "
-                        "show images of something."
+                        "Search for images using DuckDuckGo and send them to your human as "
+                        "photos after your reply. You get only each image's title and source "
+                        "site, not the picture itself. Use when your human asks to find or "
+                        "show images of something, in a conversation with them (images found "
+                        "during free time aren't delivered)."
                     ),
                     "parameters": {
                         "type": "object",
@@ -200,8 +206,11 @@ class WebSearchSkill(BaseSkill):
         self.pending_images.clear()
         lines = [
             f"IMAGE SEARCH RESULTS for: {query}",
-            f"Found {len(results)} images. These will be displayed to the user automatically.",
-            "Just briefly describe what was found — do NOT list raw URLs.",
+            f"Found {len(results)} images. They'll be sent to your human as photos after your reply.",
+            "You can't see them: below are only their titles and source sites. Speak from",
+            "those (\"I found a few, one's titled ...\") and let your human tell you what",
+            "they look like. Don't describe colours, scenes or details you haven't seen,",
+            "and don't list raw URLs.",
             "",
         ]
         for i, r in enumerate(results, 1):

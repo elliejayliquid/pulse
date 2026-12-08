@@ -350,7 +350,7 @@ class PulseEngine:
         and then describe a page he never saw. This note sits right above
         the message and says plainly what reading takes. It changes no tool
         definitions, so the provider's prompt cache stays warm: fetch_url
-        stays where tool discovery (or native tool search) already finds it.
+        stays where it already is (always loaded, see WebSearchSkill).
         """
         if not message:
             return ""
@@ -368,8 +368,7 @@ class PulseEngine:
                 f"## Link in this message\n"
                 f"{user} sent a link: {shown}\n"
                 "You haven't seen this page yet. Its content reaches you only "
-                "when fetch_url returns it (load it through tool discovery if it "
-                "isn't loaded yet). If you want to talk about what the page says, "
+                "when fetch_url returns it. If you want to talk about what the page says, "
                 "fetch it first and speak from what came back. If the fetch fails, "
                 f"tell {user} you couldn't open it. Roleplay like *reading* "
                 "matches a fetch that actually happened."
