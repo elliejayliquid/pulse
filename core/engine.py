@@ -340,6 +340,47 @@ class PulseEngine:
             return []
         return self.skill_registry.get_all_tools()
 
+    _URL_RE = re.compile(r"https?://[^\s<>()\[\]]+", re.IGNORECASE)
+
+    def _link_note(self, message: str, tools_on: bool) -> str:
+        """A note for a message that carries a link.
+
+        A link in the human's message is only text: nothing opens it. In a
+        roleplay voice a companion would write "*clicking the link* *reading*"
+        and then describe a page he never saw. This note sits right above
+        the message and says plainly what reading takes. It changes no tool
+        definitions, so the provider's prompt cache stays warm: fetch_url
+        stays where tool discovery (or native tool search) already finds it.
+        """
+        if not message:
+            return ""
+        urls = list(dict.fromkeys(self._URL_RE.findall(message)))
+        if not urls:
+            return ""
+        shown = ", ".join(u.rstrip(".,!?;:'\"") for u in urls[:3])
+        user = self.context.user_name
+        can_fetch = bool(
+            tools_on and self.skill_registry
+            and "web_search" in getattr(self.skill_registry, "skills", {})
+        )
+        if can_fetch:
+            return (
+                f"## Link in this message\n"
+                f"{user} sent a link: {shown}\n"
+                "You haven't seen this page yet. Its content reaches you only "
+                "when fetch_url returns it (load it through tool discovery if it "
+                "isn't loaded yet). If you want to talk about what the page says, "
+                "fetch it first and speak from what came back. If the fetch fails, "
+                f"tell {user} you couldn't open it. Roleplay like *reading* "
+                "matches a fetch that actually happened."
+            )
+        return (
+            f"## Link in this message\n"
+            f"{user} sent a link: {shown}\n"
+            "You can't open links right now, so you only know what the message "
+            f"itself says about this page. Tell {user} that, if it matters."
+        )
+
     def _resolve_tool_loop_params(self) -> tuple[str, int]:
         """Resolve tool loop mode and budget based on skills in play.
         
@@ -1307,9 +1348,11 @@ class PulseEngine:
         tools_on = bool(self.skill_registry) and self.tools_enabled
         skill_summary = self.skill_registry.get_skill_summary() if tools_on else []
         on_demand_manifest = self.skill_registry.get_on_demand_manifest() if tools_on else []
+        link_note = self._link_note(message, tools_on)
         messages = self.context.build_conversation_prompt(
             message, history, image_url=image_url, timeout_state=timeout_state,
-            skill_summary=skill_summary, on_demand_manifest=on_demand_manifest
+            skill_summary=skill_summary, on_demand_manifest=on_demand_manifest,
+            turn_notes=[link_note] if link_note else None,
         )
         logger.info(f"Sending {len(messages)} messages to LLM for {source} reply"
                      f"{' (with image)' if image_url else ''}...")

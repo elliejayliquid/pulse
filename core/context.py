@@ -1741,7 +1741,8 @@ You decide when to lift the timeout — not the human."""
     def build_conversation_prompt(self, user_message: str, history: list[dict] = None,
                                    image_url: str = None, timeout_state: dict = None,
                                    skill_summary: list[dict] = None,
-                                   on_demand_manifest: list[dict] = None) -> list[dict]:
+                                   on_demand_manifest: list[dict] = None,
+                                   turn_notes: list[str] = None) -> list[dict]:
         """Build a prompt for responding to a message from the user.
 
         Unlike heartbeat prompts, this includes conversation history and
@@ -1751,6 +1752,9 @@ You decide when to lift the timeout — not the human."""
             user_message: The user's text message
             history: Previous conversation messages
             image_url: Optional base64 data URI for vision (e.g. "data:image/jpeg;base64,...")
+            turn_notes: Short notes about this message only (e.g. "it holds a
+                link"). They sit in the volatile block right above the
+                message, after the cache breakpoint, so they cost no cache.
         """
         local_now = datetime.now()
 
@@ -1904,6 +1908,10 @@ You decide when to lift the timeout — not the human."""
             volatile_parts.append(archive_hint_block)
         if heartbeat_continuity_block:
             volatile_parts.append(heartbeat_continuity_block)
+        # Last, so they sit closest to the message they are about
+        for note in turn_notes or []:
+            if note:
+                volatile_parts.append(note)
 
         messages = [{"role": "system", "content": conv_system}]
         if stable_parts:

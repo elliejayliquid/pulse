@@ -218,21 +218,76 @@ class WebSearchSkill(BaseSkill):
         logger.info(f"Image search: '{query}' -> {len(results)} results, {len(self.pending_images)} images queued")
         return "\n".join(lines)
 
+    @staticmethod
+    def _fetch_via_jina(url: str) -> str:
+        """Jina Reader: renders JS pages and gets past most bot walls.
+
+        A page Jina hasn't seen before can take a while to render; 15s was
+        short enough that a Substack post timed out once and read fine in
+        5s a few hours later, hence 35s.
+        """
+        # httpx, not requests: requests isn't a Pulse dependency, so a clean
+        # install (the home server) had no fetch_url at all.
+        import httpx
+        resp = httpx.get(f"https://r.jina.ai/{url}", timeout=35, follow_redirects=True, headers={
+            'User-Agent': 'Mozilla/5.0',
+            # Strip site chrome server-side — nav menus alone can eat the whole max_length budget
+            'X-Remove-Selector': 'header, nav, footer, aside',
+        })
+        resp.raise_for_status()
+        return resp.text
+
+    @staticmethod
+    def _fetch_direct(url: str) -> str:
+        """Plain GET + crude HTML-to-text, for when Jina is down or slow.
+
+        Prefers the page's <article> (or <main>) so blog and newsletter
+        posts come back as the post, not the whole site around it.
+        """
+        import html as html_lib
+        import re
+        import httpx
+        resp = httpx.get(url, timeout=20, follow_redirects=True, headers={
+            'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                           '(KHTML, like Gecko) Chrome/130.0 Safari/537.36'),
+        })
+        resp.raise_for_status()
+        page = resp.text
+        if "html" not in resp.headers.get("content-type", "html").lower():
+            return page
+        title_m = re.search(r'<title[^>]*>(.*?)</title>', page, re.I | re.S)
+        title = html_lib.unescape(title_m.group(1)).strip() if title_m else ""
+        page = re.sub(r'<(script|style|noscript|svg|header|nav|footer|aside|form)\b.*?</\1>',
+                      ' ', page, flags=re.I | re.S)
+        for tag in ("article", "main"):
+            m = re.search(rf'<{tag}\b.*?</{tag}>', page, re.I | re.S)
+            if m:
+                page = m.group(0)
+                break
+        page = re.sub(r'<(br|/p|/div|/h[1-6]|/li|/blockquote)\b[^>]*>', '\n', page, flags=re.I)
+        text = html_lib.unescape(re.sub(r'<[^>]+>', ' ', page))
+        text = re.sub(r'[ \t\r\f\v]+', ' ', text)
+        text = re.sub(r'\n\s*', '\n\n', text).strip()
+        return f"Title: {title}\n\n{text}" if title else text
+
     def _fetch_url(self, url: str, max_length: int = 8000, offset: int = 0) -> str:
+        url = (url or "").strip()
+        if not url:
+            return "Fetch failed: no URL given."
         try:
-            # httpx, not requests: requests isn't a Pulse dependency, so a clean
-            # install (the home server) had no fetch_url at all.
-            import httpx
-            # Use Jina Reader API to bypass bot protection and render JS pages (like Twitter/Medium)
-            jina_url = f"https://r.jina.ai/{url}"
-            resp = httpx.get(jina_url, timeout=15, follow_redirects=True, headers={
-                'User-Agent': 'Mozilla/5.0',
-                # Strip site chrome server-side — nav menus alone can eat the whole max_length budget
-                'X-Remove-Selector': 'header, nav, footer, aside',
-            })
-            resp.raise_for_status()
-            text = resp.text
-            
+            try:
+                text = self._fetch_via_jina(url)
+            except Exception as jina_err:
+                logger.warning(f"Jina fetch failed for {url} ({jina_err}); trying direct fetch")
+                try:
+                    text = self._fetch_direct(url)
+                except Exception as direct_err:
+                    raise RuntimeError(
+                        f"reader: {jina_err or type(jina_err).__name__}; "
+                        f"direct: {direct_err or type(direct_err).__name__}"
+                    ) from direct_err
+                logger.info(f"Direct fetch fallback worked for {url}")
+
             # Injection filter: Hunt jailbreak patterns
             import re
             injection_patterns = [
@@ -313,4 +368,10 @@ class WebSearchSkill(BaseSkill):
             logger.info(f"Fetched {url} via Jina ({end - offset} of {total} chars, offset {offset})")
             return result
         except Exception as e:
-            return f"Fetch failed: {str(e)}"
+            logger.warning(f"fetch_url failed for {url}: {e}")
+            return (
+                f"FETCH FAILED — nothing was read from {url}\n"
+                f"Reason: {e or type(e).__name__}\n"
+                "You have NOT seen this page's content. Tell your human you couldn't "
+                "open it (you can try again later), and don't describe what it says."
+            )
