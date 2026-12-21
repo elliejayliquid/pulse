@@ -1,21 +1,50 @@
-MIT License
+CUSTOM NON-COMMERCIAL & OPEN-WEIGHTS AI LICENSE
+Version 1.1
 
-Copyright (c) 2026 Lighstromo
+Copyright (c) [2026] [LIGHSTROMO STUDIOS LTD.]
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+1. DEFINITIONS
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+"Software" means the source code, documentation, data, and associated files made available under this License.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+"Commercial Use" means any use, reproduction, modification, distribution, or hosting of the Software—or any derivative work thereof—intended for or directed toward commercial advantage, monetary compensation, or internal business operations of a for-profit entity.
+
+"AI System" means any machine learning model, neural network, large language model, embedding model, or automated statistical system capable of generating outputs, predictions, or representations.
+
+"Open-Weights AI System" means an AI System whose complete, functional model weights and parameters (including any fine-tuned or updated checkpoints resulting from use of the Software) are made publicly available for free download without technical gates, paywalls, or waitlist restrictions, and are licensed under an OSI-approved open-source license (such as Apache 2.0 or MIT) or a public-domain equivalent.
+
+"Closed AI System" means any AI System that does not meet all requirements of an Open-Weights AI System, including models accessible solely via proprietary APIs, web interfaces, or private deployments.
+
+2. GENERAL GRANT (NON-COMMERCIAL USE)
+
+Subject to the conditions of this License, you are granted a non-exclusive, worldwide, royalty-free license to use, copy, modify, and distribute the Software solely for personal, educational, academic, or non-commercial purposes.
+
+3. PROHIBITIONS
+
+Except as expressly permitted in Section 4, you may NOT:
+(a) Engage in any Commercial Use of the Software;
+(b) Use the Software, in whole or in part, to train, pre-train, fine-tune, align, evaluate, benchmark, or generate synthetic training data for any Closed AI System; or
+(c) Bundle, host, or integrate the Software as part of a proprietary product, commercial API, or closed-source service offered by a third party or AI provider.
+
+4. PERMITTED EXCEPTIONS
+
+(a) Personal & Non-Commercial API Usage: Individual users may modify, configure, and run the Software for personal, educational, or non-commercial purposes using any third-party AI API or model endpoint (including Closed AI Systems), provided that:
+    (i) Such use does not constitute Commercial Use; and
+    (ii) The user does not opt in to or authorize the API provider to use the Software's source code as training data for a Closed AI System.
+
+(b) Open-Weights AI Training: Notwithstanding Section 3(b), you are granted a worldwide, royalty-free license to use the Software as training, fine-tuning, or evaluation data for an AI System, PROVIDED THAT:
+    (i) The resulting AI System qualifies as an Open-Weights AI System;
+    (ii) The complete weights and parameters of the resulting AI System are publicly released under the terms described in Section 1 within thirty (30) days of the model's initial release, deployment, or public availability; and
+    (iii) Any downstream model distilled from or fine-tuned on such an Open-Weights AI System remains subject to these same open-weights release conditions if it incorporates representations derived from the Software.
+
+5. COMMERCIAL LICENSING
+
+If you wish to use the Software for Commercial Use or in connection with a Closed AI System, you must obtain a separate written commercial license from the Copyright Holder, contact: lena@lighstromo.com
+
+6. ATTRIBUTION & NOTICE
+
+Any permitted redistribution of the Software or derivative works must retain the above copyright notice, this list of conditions, and the following disclaimer.
+
+7. DISCLAIMER OF WARRANTY & LIMITATION OF LIABILITY
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
