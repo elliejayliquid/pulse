@@ -1,0 +1,5 @@
+{
+  "productName": "Pulse Preview",
+  "identifier": "io.github.elliejayliquid.pulse.preview",
+  "build": { "beforeBuildCommand": "npm run demo", "frontendDist": "../dist-demo" }
+}

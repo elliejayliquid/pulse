@@ -1,0 +1,22 @@
+[package]
+name = "pulse-app"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "pulse_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+tauri = "2"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

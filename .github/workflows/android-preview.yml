@@ -1,0 +1,88 @@
+# A test build of the phone app with sample data. It holds no private data and
+# uses no secrets. Get the APK from the finished run, under Artifacts.
+name: Android preview
+
+on:
+  push:
+    branches: [feat/app-engine-groundwork]
+    paths: ["app/**", ".github/workflows/android-preview.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: app
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Phone, abi: aarch64 }
+          - { name: Emulator test, abi: x86_64 }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: rustup target add ${{ matrix.abi }}-linux-android
+      - run: npm ci
+
+      - name: Build
+        run: |
+          export NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          version='{"bundle":{"android":{"versionCode":${{ github.run_number }}}}}'
+          npx tauri android init --ci --skip-targets-install -c src-tauri/preview.conf.json
+          npx tauri icon src-tauri/icon.svg
+          npx tauri android build --ci --apk --target ${{ matrix.abi }} -c src-tauri/preview.conf.json -c "$version"
+
+      # Every run signs with a new throwaway key, so an older preview has to be
+      # uninstalled first. The real app will need one lasting key, kept secret.
+      - name: Sign
+        run: |
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          key="$RUNNER_TEMP/preview.keystore"
+          keytool -genkeypair -keystore "$key" -storepass preview -alias preview -dname "CN=Pulse Preview" \
+            -keyalg RSA -keysize 2048 -validity 3650
+          apk=$(find src-tauri/gen/android/app/build/outputs/apk -name '*release*.apk')
+          "$tools/zipalign" -P 16 4 "$apk" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" sign --ks "$key" --ks-pass pass:preview --out pulse-preview.apk "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" verify --verbose pulse-preview.apk | head -5
+          "$tools/aapt2" dump badging pulse-preview.apk | grep -E '^(package|sdkVersion|targetSdk|application-label:|native-code|uses-permission)'
+          ls -lh pulse-preview.apk
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.abi == 'aarch64'
+        with:
+          name: pulse-preview-apk
+          path: app/pulse-preview.apk
+          retention-days: 30
+
+      - name: Try it in an emulator
+        if: matrix.abi == 'x86_64'
+        timeout-minutes: 15
+        run: scripts/try-android.sh pulse-preview.apk io.github.elliejayliquid.pulse.preview
+      - uses: actions/upload-artifact@v7
+        if: always() && matrix.abi == 'x86_64'
+        with:
+          name: emulator-screens
+          path: app/screens
+          retention-days: 7
