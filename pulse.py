@@ -480,6 +480,19 @@ async def main(config_path: str, persona_name: str | None = None, local_anyway: 
     if telegram_channel:
         telegram_channel.set_engine(engine)
 
+    # The Pulse app (chat page and API). It needs the engine from the start.
+    if channel_config.get("app", {}).get("enabled", False):
+        try:
+            from channels.app import AppChannel
+            app_channel = AppChannel(config)
+            app_channel.set_engine(engine)
+            await app_channel.initialize()
+            channels["app"] = app_channel
+        except ImportError as e:
+            logger.warning(f"The Pulse app needs starlette and uvicorn ({e}): pip install -r requirements.txt")
+        except Exception as e:
+            logger.error(f"The Pulse app couldn't start: {e}")
+
     # Handle graceful shutdown
     def signal_handler(sig, frame):
         logger.info("\nShutdown signal received...")

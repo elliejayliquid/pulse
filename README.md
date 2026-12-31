@@ -53,6 +53,8 @@ core/
 channels/
   telegram.py             # Bidirectional Telegram bot
   toast.py                # Windows desktop notifications
+  app.py                  # Pulse app: chat page and API (experimental)
+app/                      # The chat page itself (React + TypeScript)
 skills/                   # Auto-discovered — just drop a .py file here
   memory.py               # Save, search, list, browse memories
   journal.py              # Markdown journal + pinned identity
@@ -245,7 +247,7 @@ voice_notes: Describe how you communicate — tone, cadence, quirks.
 
 All `{name}` and `{user_name}` placeholders are resolved automatically. YAML is recommended for readability — JSON is also supported.
 
-### Telegram (currently required, more channels planned)
+### Telegram
 
 1. Create a bot via [@BotFather](https://t.me/botfather) on Telegram
 2. Copy `.env.example` to `.env` and add your token:
@@ -276,6 +278,33 @@ Send `/help` for this list in the chat; the commands also show up in Telegram's 
 | `/timeout` | Check or clear an active model-initiated timeout |
 | `/retry` | Re-process your last message after an LLM/API error |
 | `/resend` | Re-deliver the last reply without re-calling the LLM |
+
+### Pulse app (experimental)
+
+A chat page in your browser. It shows one shared conversation: what you write here, what you write on Telegram, heartbeats and reminders. You can use it with or without Telegram.
+
+1. Build the page once, and again after updates (needs [Node.js](https://nodejs.org) 22 or newer):
+
+   ```
+   cd app
+   npm install
+   npm run build
+   ```
+
+2. In the persona's `config.yaml`, turn it on. Each companion that uses the app needs its own port:
+
+   ```yaml
+   channels:
+     app:
+       enabled: true
+       port: 8787
+   ```
+
+3. Restart the companion and open the link in `personas/<name>/data/app_link.txt`. Treat that link like a password: whoever has it can read and write in your chat. To replace it, delete `app_token.txt` next to it and restart.
+
+The page is only reachable from the same computer. For now, heartbeats and reminders are still sent to Telegram and desktop notifications as before, and also appear in the app.
+
+To look at the page with sample data, run `npm run demo` in `app` and then `npx vite preview --outDir dist-demo`.
 
 ### Run
 

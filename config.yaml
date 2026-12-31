@@ -233,6 +233,10 @@ channels:
     command_menu: true            # Menu button + "/" autocomplete beside the input box.
                                   # false clears it (wider typing area); /help still works.
                                   # Takes effect on restart.
+  app:                            # Chat page in your browser (experimental). Works alongside Telegram.
+    enabled: false                # Your private link is saved as app_link.txt in the persona's data folder
+    host: "127.0.0.1"             # this computer only
+    port: 8787                    # each companion that uses the app needs its own port
 
 # --- Voice Transcription (optional) ---
 # Transcribe Telegram voice messages to text locally using whisper.cpp.

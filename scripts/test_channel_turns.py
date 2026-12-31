@@ -281,12 +281,13 @@ async def failure(rig):
     check("a crashed turn doesn't block the next one", reply == "fine")
 
 
-scenario("a Telegram reply", telegram_reply)
-scenario("proactive messages", proactive)
-scenario("no reply from the model", no_reply)
-scenario("messages, heartbeat and reminder at once", overlap)
-scenario("voice notes stay with their reply", skill_output)
-scenario("a turn that crashes", failure)
+if __name__ == "__main__":
+    scenario("a Telegram reply", telegram_reply)
+    scenario("proactive messages", proactive)
+    scenario("no reply from the model", no_reply)
+    scenario("messages, heartbeat and reminder at once", overlap)
+    scenario("voice notes stay with their reply", skill_output)
+    scenario("a turn that crashes", failure)
 
-print("\nAll passed." if not failures else f"\n{failures} failed.")
-sys.exit(1 if failures else 0)
+    print("\nAll passed." if not failures else f"\n{failures} failed.")
+    sys.exit(1 if failures else 0)

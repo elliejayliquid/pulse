@@ -70,6 +70,7 @@ _VOICE_REVIEW_MARKUP = InlineKeyboardMarkup(
 _VOICE_REVIEW_HINT = "\n\n_Reply to this message to edit_"
 
 from channels.base import Channel
+from core import commands
 
 logger = logging.getLogger(__name__)
 
@@ -773,16 +774,7 @@ class TelegramChannel(Channel):
                     raise
 
     def _llm_failure_text(self, fallback: str) -> str:
-        """Reply text for a failed LLM call: a plain fix-it note for credits/key/
-        model-access problems, otherwise the fallback with the raw error."""
-        from core.llm_errors import classify_llm_error, describe_llm_error
-        engine = self._engine
-        error = getattr(engine.llm, "last_error", "") if engine else ""
-        kind = classify_llm_error(error)
-        if kind:
-            ptype = engine.config.get("provider", {}).get("type")
-            return describe_llm_error(kind, ptype, engine.context.ai_name)
-        return f"({fallback}: {error})" if error else f"({fallback})"
+        return commands.llm_failure_text(self._engine, fallback)
 
     async def _send_reasoning(self, message, reasoning: str):
         """Send the model's chain of thought as an expandable blockquote.
@@ -1158,46 +1150,7 @@ class TelegramChannel(Channel):
 
     async def _cmd_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle /status — show current Pulse status."""
-        if not self._engine:
-            await update.message.reply_text("Engine not connected yet.")
-            return
-
-        active_schedules = self._engine.scheduler.list_active()
-        quiet = getattr(self._engine, "_manual_quiet", False)
-        if quiet:
-            heartbeat_line = "paused (quiet mode)"
-        elif self._engine.heartbeat_waiting_for_human():
-            heartbeat_line = "waiting for your next message"
-        else:
-            heartbeat_line = f"every {self._engine.interval // 60}m"
-            if self._engine._unanswered_heartbeats and self._engine.away_mode == "taper":
-                heartbeat_line += f", tapering ({self._engine._unanswered_heartbeats} unanswered)"
-        status_lines = [
-            "Pulse Status:",
-            f"  Heartbeat: {heartbeat_line}",
-            f"  Away mode: {self._away_mode_text()}",
-            f"  Quiet mode: {'on — /quiet to resume' if quiet else 'off'}",
-            f"  LLM server: {'connected' if self._engine.llm._available else 'disconnected'}",
-            f"  Active schedules: {len(active_schedules)}",
-        ]
-        for s in active_schedules[:5]:
-            status_lines.append(f"    - {s['task']} ({s.get('schedule_type', '?')})")
-
-        await update.message.reply_text("\n".join(status_lines))
-
-    _AWAY_MODE_HELP = {
-        "always": "heartbeats keep their usual rhythm while you're away",
-        "taper": "each unanswered heartbeat waits twice as long as the last",
-        "once": "one heartbeat after you go quiet, then none until you write",
-    }
-
-    def _away_mode_text(self) -> str:
-        """'once (set by /heartbeat; config: always)' style summary for /status."""
-        engine = self._engine
-        mode = engine.away_mode
-        if engine._away_mode_override:
-            return f"{mode} (set by /heartbeat; config: {engine._away_mode_config})"
-        return mode
+        await update.message.reply_text(commands.status(self._engine))
 
     async def _cmd_heartbeat(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle /heartbeat — run one heartbeat now, or switch the away mode.
@@ -1207,233 +1160,57 @@ class TelegramChannel(Channel):
         /heartbeat default          back to the config's away mode
         /heartbeat mode             show the current away mode
         """
-        engine = self._engine
-        if not engine:
-            await update.message.reply_text("Engine not connected yet.")
-            return
-
-        word = (context.args[0].strip().lower() if context.args else "")
-        if word in ("always", "taper", "once", "default", "reset"):
-            mode = engine.set_away_mode(None if word in ("default", "reset") else word)
-            suffix = " (until /heartbeat default)" if engine._away_mode_override else " (from config)"
-            await update.message.reply_text(
-                f"Away mode: {mode}{suffix} — {self._AWAY_MODE_HELP[mode]}."
-            )
-            return
-        if word in ("mode", "status", "help"):
-            await update.message.reply_text(
-                f"Away mode: {self._away_mode_text()} — {self._AWAY_MODE_HELP[engine.away_mode]}.\n\n"
-                "/heartbeat — run one heartbeat now\n"
-                "/heartbeat once | taper | always — change the away mode (kept across restarts)\n"
-                "/heartbeat default — back to the config setting"
-            )
-            return
-        if word:
-            await update.message.reply_text(
-                "I know: /heartbeat (run one now), /heartbeat once | taper | always, "
-                "/heartbeat default, /heartbeat mode."
-            )
-            return
-
-        if engine._heartbeat_in_progress:
-            await update.message.reply_text("A heartbeat is already running — hang on a moment.")
-            return
-
-        name = engine.context.ai_name
-        typing_task = self._start_typing_loop(update.effective_chat)
-        try:
-            response = await engine.run_heartbeat_tick(manual=True)
-        except RuntimeError:
-            await update.message.reply_text("A heartbeat is already running — hang on a moment.")
-            return
-        except Exception as e:
-            logger.error(f"/heartbeat failed: {e}", exc_info=True)
-            await update.message.reply_text(f"Heartbeat failed: {e}")
-            return
-        finally:
-            typing_task.cancel()
-
-        # A notify already arrived as its own message; only report the quiet outcomes.
-        if response is None and engine._heartbeat_skipped:
-            await update.message.reply_text(
-                "Couldn't run the heartbeat — the model isn't reachable right now."
-            )
-        elif response is None or response.action != "notify":
-            await update.message.reply_text(f"{name} spent this heartbeat quietly — no message this time.")
+        word = context.args[0] if context.args else ""
+        text = commands.heartbeat_setting(self._engine, word)
+        if text is None:
+            typing_task = self._start_typing_loop(update.effective_chat)
+            try:
+                text = await commands.heartbeat_now(self._engine)
+            finally:
+                typing_task.cancel()
+        if text:
+            await update.message.reply_text(text)
 
     async def _cmd_quiet(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle /quiet — sticky toggle for manual quiet mode (no heartbeats).
 
         Saved by the engine, so it stays on across restarts too.
         """
-        if self._engine:
-            if self._engine.set_manual_quiet(not self._engine._manual_quiet):
-                await update.message.reply_text(
-                    "Quiet mode on — no proactive messages, even while we chat. "
-                    "Send /quiet again to turn it back off (check /status anytime)."
-                )
-            else:
-                await update.message.reply_text(
-                    "Quiet mode off — heartbeats resumed!"
-                )
-        else:
-            await update.message.reply_text("Engine not connected.")
+        await update.message.reply_text(commands.quiet(self._engine))
 
     async def _cmd_ping(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle /ping — instant bot-alive check (no LLM needed)."""
-        history_len = 0
-        llm_ok = False
-        if self._engine:
-            history_len = len(self._engine.context._load_conversation())
-            llm_ok = self._engine.llm._available is not False
-        await update.message.reply_text(
-            f"pong! Bot alive.\n"
-            f"  Conversation history: {history_len} messages\n"
-            f"  LLM last known: {'ok' if llm_ok else 'down'}"
-        )
+        await update.message.reply_text(commands.ping(self._engine))
 
     async def _cmd_tasks(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle /tasks — show task list directly, no LLM involved."""
-        if not self._engine or not self._engine.skill_registry:
-            await update.message.reply_text("Engine not connected yet.")
-            return
-
-        tasks_skill = self._engine.skill_registry.get_skill("tasks")
-        if not tasks_skill:
-            await update.message.reply_text("Tasks skill not loaded.")
-            return
-
-        data = tasks_skill._read_tasks()
-        tasks = data.get("tasks", [])
-        if not tasks:
-            await update.message.reply_text("No tasks yet!")
-            return
-
-        # Show all tasks — pending first, then completed
-        pending = [t for t in tasks if not t["completed"]]
-        completed = [t for t in tasks if t["completed"]]
-
-        lines = ["📋 Tasks:"]
-        for t in pending:
-            lines.append(f"  ☐ {t['id']}. {t['description']}")
-        for t in completed:
-            lines.append(f"  ✅ {t['id']}. {t['description']}")
-
-        await update.message.reply_text("\n".join(lines))
+        await update.message.reply_text(commands.tasks(self._engine))
 
     async def _cmd_tasks_clear(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle /tasks_clear — remove all completed tasks."""
-        if not self._engine or not self._engine.skill_registry:
-            await update.message.reply_text("Engine not connected yet.")
-            return
-
-        tasks_skill = self._engine.skill_registry.get_skill("tasks")
-        if not tasks_skill:
-            await update.message.reply_text("Tasks skill not loaded.")
-            return
-
-        data = tasks_skill._read_tasks()
-        before = len(data.get("tasks", []))
-        data["tasks"] = [t for t in data["tasks"] if not t["completed"]]
-        after = len(data["tasks"])
-        tasks_skill._write_tasks(data)
-
-        cleared = before - after
-        if cleared:
-            await update.message.reply_text(f"Cleared {cleared} completed task{'s' if cleared != 1 else ''}.")
-        else:
-            await update.message.reply_text("Nothing to clear — no completed tasks.")
+        await update.message.reply_text(commands.tasks_clear(self._engine))
 
     async def _cmd_remind(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle /remind <text> — quick reminder via scheduler."""
-        if not self._engine:
-            await update.message.reply_text("Engine not connected yet.")
-            return
-
-        text = update.message.text.replace("/remind", "").strip()
-        if not text:
-            await update.message.reply_text("Usage: /remind <what to remember> in <time>\nExample: /remind check deployment in 2 hours")
-            return
-
-        # Try to split into task and time
-        if " in " in text:
-            parts = text.rsplit(" in ", 1)
-            task = parts[0].strip()
-            when = "in " + parts[1].strip()
-        else:
-            task = text
-            when = "in 1 hours"  # default: 1 hour
-
-        entry = self._engine.scheduler.add(
-            task=f"Remind user: {task}",
-            created_by="user-telegram",
-            when=when
-        )
-        if entry.pop("_was_deduped", False):
-            existing_when = entry.get("run_at_local") or entry.get("cron") or entry.get("run_at", "?")
-            await update.message.reply_text(
-                f"⚠️ Reminder rejected — a similar one already exists.\n"
-                f"Existing: \"{entry.get('task', '')}\"\n"
-                f"Fires at: {existing_when}\n"
-                f"ID: {entry['id']}"
-            )
-        else:
-            await update.message.reply_text(f"Got it! I'll remind you: \"{task}\"\nSchedule ID: {entry['id']}")
+        text = update.message.text.replace("/remind", "")
+        await update.message.reply_text(commands.remind(self._engine, text, created_by="user-telegram"))
 
     async def _cmd_garden(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle /garden — render personal garden state and send as PNG."""
-        if not self._engine or not self._engine.skill_registry:
-            await update.message.reply_text("Engine not connected yet.")
-            return
-
-        garden_skill = self._engine.skill_registry.get_skill("garden")
-        if not garden_skill:
-            await update.message.reply_text("Garden skill not loaded.")
-            return
-
-        await update.message.chat.send_action("upload_photo")
-        
-        # Trigger a view (this queues the PNG snapshot)
-        result = await asyncio.to_thread(garden_skill.execute, "garden_view", {"show": True})
-        
-        # The garden is the resident's own work — credit them by name
-        context_mgr = getattr(self._engine, "context", None)
-        resident = getattr(context_mgr, "ai_name", "") or "Your companion"
-        grid = result.split("\n\n(A PNG snapshot")[0]  # that note is for the companion, not Lena
-
-        # Pull from queue and send directly
-        if garden_skill.pending_images:
-            img_path = garden_skill.pending_images.pop(0)
-            if not await self.send_photo(img_path, caption=f"Here's {resident}'s garden 🌿"):
-                await update.message.reply_text(f"{resident}'s garden picture wouldn't send, but here's the view:\n\n{grid}")
-        else:
-            await update.message.reply_text(f"Couldn't draw {resident}'s garden right now, but here's the view:\n\n{grid}")
+        if self._engine and self._engine.skill_registry and self._engine.skill_registry.get_skill("garden"):
+            await update.message.chat.send_action("upload_photo")
+        picture, caption, grid = await commands.garden(self._engine)
+        if picture:
+            if await self.send_photo(picture, caption=caption):
+                return
+            resident = self._engine.context.ai_name or "Your companion"
+            caption = f"{resident}'s garden picture wouldn't send, but here's the view:"
+        await update.message.reply_text(f"{caption}\n\n{grid}" if grid else caption)
 
     async def _cmd_timeout(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle /timeout — check status or clear active timeout."""
-        if not self._engine:
-            await update.message.reply_text("Engine not connected yet.")
-            return
-
-        text = update.message.text.replace("/timeout", "").strip()
-        if text.lower() == "clear":
-            if self._engine._lift_timeout(note="admin_override", lifted_by="admin_override"):
-                await update.message.reply_text("✅ Timeout cleared.")
-            else:
-                await update.message.reply_text("No active timeout to clear.")
-            return
-
-        timeout = self._engine._check_timeout_state()
-        if not timeout:
-            await update.message.reply_text("No active timeout.")
-            return
-
-        msg = self._engine._format_timeout_message(timeout)
-        history = self._engine.db.get_timeout_history(limit=5) if self._engine.db else []
-        count = len(history)
-        
-        status = f"Current Status:\n{msg}\n\n(Total timeouts with this user: {count})"
-        await update.message.reply_text(status)
+        word = update.message.text.replace("/timeout", "")
+        await update.message.reply_text(commands.timeout(self._engine, word))
 
     async def _cmd_retry(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Handle /retry — re-process the last user message."""

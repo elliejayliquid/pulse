@@ -44,6 +44,13 @@ TAPER_MAX_DOUBLINGS = 5            # 30 min interval -> at most 16 h
 TAPER_MAX_SECONDS = 24 * 3600
 
 
+# Told to the companion next to the message itself, after the cached part of
+# the prompt, because the human may switch between channels at any time.
+_SOURCE_NOTES = {
+    "app": "(This message came through the Pulse app rather than Telegram. Regular Markdown works there.)",
+}
+
+
 def _text(text: str | None) -> dict | None:
     return {"type": "text", "text": text} if text and text.strip() else None
 
@@ -73,6 +80,7 @@ class PulseEngine:
 
         # What the human sees, for the app (core/chat_log.py)
         self.chat_log = None
+        self.media_store = None  # set by the app channel: keeps pictures and voice notes for it
         if self.db:
             self.chat_log = ChatLog(self.db, config.get("_persona_name"))
             self.chat_log.backfill()
@@ -982,7 +990,7 @@ class PulseEngine:
             msg = f"⏸️ Timeout (soft) {verb}\n{reason}\n\nYou can still send messages — I'm reading them."
         return msg
 
-    async def _flush_pending_skill_output(self):
+    async def _flush_pending_skill_output(self, deliver: bool = True):
         """Send or clear pending output from skills after non-conversation use.
 
         Heartbeat and scheduled tasks can trigger tools like speak or web_search,
@@ -993,11 +1001,12 @@ class PulseEngine:
 
         Voice messages are sent directly to the chat.  Web search sources/images
         are cleared (they don't make sense standalone without conversation context).
+        deliver=False only clears: an app reply already has them in the chat log.
         """
         if not self.skill_registry:
             return
 
-        telegram = self.channels.get("telegram")
+        telegram = self.channels.get("telegram") if deliver else None
 
         # TTS — send any queued voice messages
         tts_skill = self.skill_registry.get_skill("tts")
@@ -1094,24 +1103,34 @@ class PulseEngine:
         def queued(skill: str, attr: str) -> list:
             return list(getattr(self.skill_registry.get_skill(skill), attr, None) or [])
 
-        parts = [{"type": "voice", "text": text} for _path, text in queued("tts", "pending_voices")]
+        parts = [self._media({"type": "voice", "text": text}, path)
+                 for path, text in queued("tts", "pending_voices")]
         sources = queued("web_search", "pending_sources")
         if sources:
             parts.append({"type": "sources", "items": [{"title": s["title"], "url": s["url"]} for s in sources]})
         parts += [{"type": "image", "url": url} for url in queued("web_search", "pending_images")]
         for skill in ("paint", "garden"):
-            parts += [{"type": "image", "file": Path(str(p)).name, "from": skill}
+            parts += [self._media({"type": "image", "from": skill}, Path(str(p)))
                       for p in queued(skill, "pending_images")]
         parts += [{"type": "sticker", "id": s} for s in queued("sticker", "pending_stickers")]
-        parts += [{"type": "draft", "title": f["title"], "version": f["number"]}
+        parts += [self._media({"type": "draft", "title": f["title"], "version": f["number"],
+                               "filename": f["filename"]}, (f["data"], ".html"))
                   for f in queued("documents", "pending_files")]
         return parts
 
-    def _log_event(self, author: str, origin: str, parts: list[dict | None]) -> None:
+    def _media(self, part: dict, source) -> dict:
+        """part, with a copy of its file kept for the app when it's in use."""
+        store = getattr(self, "media_store", None)
+        name = store.keep(source) if store else None
+        return {**part, "media": name} if name else part
+
+    def _log_event(self, author: str, origin: str, parts: list[dict | None],
+                   client_id: str | None = None) -> int | None:
         """Add to the chat log, if there is one. A lone tool list isn't a message."""
         log = getattr(self, "chat_log", None)
         if log and any(p and p["type"] != "tools" for p in parts):
-            log.add(author, origin, parts)
+            return log.add(author, origin, parts, client_id=client_id)
+        return None
 
     @staticmethod
     def _normalize_for_repeat(text: str) -> str:
@@ -1358,7 +1377,8 @@ class PulseEngine:
 
     async def handle_message(self, message: str, source: str = "telegram",
                             image_url: str = None,
-                            channel_message_id: int = None) -> tuple[str, list[str], str, list[int]]:
+                            channel_message_id: int = None,
+                            logged: bool = False) -> tuple[str, list[str], str, list[int]]:
         """Handle an incoming message and return the companion's response.
 
         This is for bidirectional chat (Telegram, future voice, etc.).
@@ -1383,14 +1403,20 @@ class PulseEngine:
         # Count as activity on arrival, even if a heartbeat is still finishing
         self._mark_activity()
         self._last_conversation_at = time.time()
+        if not logged:
+            self.log_incoming(message, source, image_url)
         async with self.turn():
             return await self._message_turn(message, source, image_url, channel_message_id)
+
+    def log_incoming(self, message: str, source: str, image_url: str | None = None,
+                     client_id: str | None = None) -> int | None:
+        """Put the human's message in the chat log as it arrives."""
+        image = self._media({"type": "image"}, image_url) if image_url else None
+        return self._log_event("user", source, [image, _text(message)], client_id)
 
     async def _message_turn(self, message: str, source: str, image_url: str | None,
                             channel_message_id: int | None) -> tuple[str, list[str], str, list[int]]:
         """The body of handle_message, once it's this turn's go."""
-        self._log_event("user", source, [{"type": "image"} if image_url else None, _text(message)])
-
         # Reset heartbeat timer — conversation is active, re-roll interval
         self.interval = self._roll_heartbeat_interval()
         self._human_is_back()
@@ -1426,7 +1452,7 @@ class PulseEngine:
         messages = self.context.build_conversation_prompt(
             message, history, image_url=image_url, timeout_state=timeout_state,
             skill_summary=skill_summary, on_demand_manifest=on_demand_manifest,
-            turn_notes=[link_note] if link_note else None,
+            turn_notes=[note for note in (link_note, _SOURCE_NOTES.get(source)) if note] or None,
         )
         logger.info(f"Sending {len(messages)} messages to LLM for {source} reply"
                      f"{' (with image)' if image_url else ''}...")

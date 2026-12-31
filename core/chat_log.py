@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS chat_events (
     origin          TEXT NOT NULL,              -- telegram, app, heartbeat, reminder, dev_tick, history
     parts           TEXT NOT NULL,              -- JSON list of {"type": ...}
     created_at      TEXT NOT NULL,              -- UTC, ISO 8601
-    message_id      INTEGER                     -- messages.id, when copied from there
+    message_id      INTEGER,                    -- messages.id, when copied from there
+    client_id       TEXT UNIQUE                 -- the app's own id, so a resent message counts once
 )"""
 _INDEX = "CREATE INDEX IF NOT EXISTS idx_chat_events_conversation ON chat_events(conversation_id, id)"
 
@@ -41,27 +42,49 @@ class ChatLog:
     def __init__(self, db, companion_id: str | None = None):
         self.conn = db.conn
         self.companion_id = companion_id
+        self.on_add = None  # called with each new event, on the thread that added it
         self.conn.execute(_TABLE)
         self.conn.execute(_INDEX)
         self.conn.commit()
 
-    def add(self, author: str, origin: str, parts: list[dict], conversation_id: str = HOME) -> int | None:
+    def add(self, author: str, origin: str, parts: list[dict], conversation_id: str = HOME,
+            client_id: str | None = None) -> int | None:
         """Append one event. Never raises: the log must not break a conversation."""
         parts = [p for p in parts if p]
         if not parts:
             return None
         try:
             cur = self.conn.execute(
-                "INSERT INTO chat_events (conversation_id, author, author_id, origin, parts, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO chat_events (conversation_id, author, author_id, origin, parts, created_at, "
+                "client_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (conversation_id, author, self.companion_id if author == "companion" else None, origin,
-                 json.dumps(parts, ensure_ascii=False), datetime.now(timezone.utc).isoformat(timespec="seconds")),
+                 json.dumps(parts, ensure_ascii=False), datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                 client_id),
             )
             self.conn.commit()
-            return cur.lastrowid
         except (sqlite3.Error, TypeError, ValueError) as e:
             logger.error(f"Couldn't add to the chat log: {e}")
             return None
+        if self.on_add:
+            try:
+                self.on_add(self.get(cur.lastrowid))
+            except Exception as e:
+                logger.warning(f"Chat log listener failed: {e}")
+        return cur.lastrowid
+
+    def get(self, event_id: int) -> dict | None:
+        row = self.conn.execute("SELECT * FROM chat_events WHERE id = ?", (event_id,)).fetchone()
+        return self._event(row) if row else None
+
+    def by_client_id(self, client_id: str) -> dict | None:
+        row = self.conn.execute("SELECT * FROM chat_events WHERE client_id = ?", (client_id,)).fetchone()
+        return self._event(row) if row else None
+
+    def last_from_user(self, conversation_id: str = HOME) -> dict | None:
+        row = self.conn.execute(
+            "SELECT * FROM chat_events WHERE conversation_id = ? AND author = 'user' ORDER BY id DESC LIMIT 1",
+            (conversation_id,)).fetchone()
+        return self._event(row) if row else None
 
     def page(self, before: int | None = None, limit: int = 50, conversation_id: str = HOME) -> list[dict]:
         """The newest events, or those just before an id. Oldest first."""
