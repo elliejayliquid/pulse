@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "demo": "tsc && vite build --mode demo --outDir dist-demo"
+    "demo": "tsc && vite build --mode demo --outDir dist-demo",
+    "tauri": "tauri"
   },
   "dependencies": {
     "react": "^19.3.1",
