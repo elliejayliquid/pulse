@@ -1082,7 +1082,7 @@ You decide when to lift the timeout — not the human."""
         """Save conversation history to DB (or JSON fallback).
 
         Smart diff: appends only new messages when the list grew (normal case),
-        or clears and re-inserts when the list shrank (post-summarization trim).
+        or starts a new session when the list shrank, so the old rows are kept.
         """
         if self._db:
             session_id = self._ensure_active_session()
@@ -1105,8 +1105,10 @@ You decide when to lift the timeout — not the human."""
                     new_ids.append(row_id)
                 return new_ids
             else:
-                # History was trimmed (summarization fallback) — clear and reinsert
-                self._db.clear_session_messages(session_id)
+                # History was trimmed: close the old session and continue in a
+                # new one. Never delete the rows, they are the only full copy.
+                self.archive_conversation(existing)
+                session_id = self._active_session_id
                 new_ids = []
                 for msg in messages:
                     content = msg.get("content", "")
