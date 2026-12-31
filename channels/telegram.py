@@ -1006,6 +1006,27 @@ class TelegramChannel(Channel):
         except Exception:
             pass
 
+    async def _ask_engine(self, message, text: str, typing_task: asyncio.Task,
+                          image_url: str | None = None, stash: bool = False) -> tuple:
+        """Send a message to the companion and deliver what its skills queued.
+
+        Both happen in one engine turn, so a heartbeat or another message can't
+        take this reply's voice notes or pictures. stash keeps the reply for
+        /resend. Returns handle_message's values plus whether voice was sent.
+        """
+        async with self._engine.turn():
+            reply, tools_used, reasoning, msg_db_ids = await self._engine.handle_message(
+                text, source="telegram", image_url=image_url,
+                channel_message_id=message.message_id
+            )
+            typing_task.cancel()
+            if stash:
+                self._last_reply = reply
+                self._last_reply_reasoning = reasoning
+                self._last_reply_tools = tools_used
+            voice_sent = await self._send_pending_skill_output(message, reply or "", tools_used)
+        return reply, tools_used, reasoning, msg_db_ids, voice_sent
+
     async def _send_pending_skill_output(self, message, reply: str,
                                          tools_used: list[str]) -> bool:
         """Handle pending output from skills (TTS voice, web sources, images).
@@ -1433,22 +1454,11 @@ class TelegramChannel(Channel):
             typing_task = self._start_typing_loop(update.effective_chat)
             try:
                 # Route to companion via the engine using the stashed message
-                reply, tools_used, reasoning, msg_db_ids = await self._engine.handle_message(
-                    self._last_user_message, source="telegram",
-                    channel_message_id=update.message.message_id
+                reply, tools_used, reasoning, msg_db_ids, voice_sent = await self._ask_engine(
+                    update.message, self._last_user_message, typing_task, stash=True
                 )
             finally:
                 typing_task.cancel()
-
-            # Stash reply for /resend
-            self._last_reply = reply
-            self._last_reply_reasoning = reasoning
-            self._last_reply_tools = tools_used
-
-            # Handle output same as _on_message
-            voice_sent = await self._send_pending_skill_output(
-                update.message, reply or "", tools_used
-            )
 
             if self._show_reasoning and reasoning:
                 await self._send_reasoning(update.message, reasoning)
@@ -1596,22 +1606,11 @@ class TelegramChannel(Channel):
             typing_task = self._start_typing_loop(update.effective_chat)
             try:
                 # Get response from companion via the engine
-                reply, tools_used, reasoning, msg_db_ids = await self._engine.handle_message(
-                    full_message, source="telegram",
-                    channel_message_id=reply_update.message.message_id
+                reply, tools_used, reasoning, msg_db_ids, voice_sent = await self._ask_engine(
+                    reply_update.message, full_message, typing_task, stash=True
                 )
             finally:
                 typing_task.cancel()
-
-            # Stash reply for /resend
-            self._last_reply = reply
-            self._last_reply_reasoning = reasoning
-            self._last_reply_tools = tools_used
-
-            # Check for pending voice/skill output
-            voice_sent = await self._send_pending_skill_output(
-                reply_update.message, reply or "", tools_used
-            )
 
             # Optional: show the model's chain of thought before the reply.
             # Goes out before the text so the user reads "thinking → answer"
@@ -1670,16 +1669,11 @@ class TelegramChannel(Channel):
                 logger.info(f"Photo downloaded: {len(photo_bytes)} bytes, sending to LLM...")
 
                 # Get response from companion via the engine (with image)
-                reply, tools_used, reasoning, msg_db_ids = await self._engine.handle_message(
-                    caption, source="telegram", image_url=image_url,
-                    channel_message_id=update.message.message_id
+                reply, tools_used, reasoning, msg_db_ids, voice_sent = await self._ask_engine(
+                    update.message, caption, typing_task, image_url=image_url
                 )
             finally:
                 typing_task.cancel()
-
-            voice_sent = await self._send_pending_skill_output(
-                update.message, reply or "", tools_used
-            )
             if self._show_reasoning and reasoning:
                 await self._send_reasoning(update.message, reasoning)
             if tools_used:
@@ -1781,16 +1775,11 @@ class TelegramChannel(Channel):
                         saved.name, reply_to.message_id if reply_to else None)
                 self._last_user_message = message
 
-                reply, tools_used, reasoning, msg_db_ids = await self._engine.handle_message(
-                    message, source="telegram",
-                    channel_message_id=update.message.message_id
+                reply, tools_used, reasoning, msg_db_ids, voice_sent = await self._ask_engine(
+                    update.message, message, typing_task
                 )
             finally:
                 typing_task.cancel()
-
-            voice_sent = await self._send_pending_skill_output(
-                update.message, reply or "", tools_used
-            )
             if self._show_reasoning and reasoning:
                 await self._send_reasoning(update.message, reasoning)
             if tools_used:
@@ -1891,16 +1880,11 @@ class TelegramChannel(Channel):
 
         typing_task = self._start_typing_loop(user_msg.chat)
         try:
-            reply, tools_used, reasoning, msg_db_ids = await self._engine.handle_message(
-                f"🎙️ {text}", source="telegram",
-                channel_message_id=user_msg.message_id
+            reply, tools_used, reasoning, msg_db_ids, voice_sent = await self._ask_engine(
+                user_msg, f"🎙️ {text}", typing_task
             )
         finally:
             typing_task.cancel()
-
-        voice_sent = await self._send_pending_skill_output(
-            user_msg, reply or "", tools_used
-        )
         if self._show_reasoning and reasoning:
             await self._send_reasoning(user_msg, reasoning)
         if tools_used:

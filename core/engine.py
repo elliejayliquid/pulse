@@ -25,11 +25,13 @@ try:
 except ImportError:
     AnthropicClient = None
 from core.llm_openai import OpenAIResponsesClient
+from core.chat_log import ChatLog
 from core.context import ContextManager
 from core.scheduler import ScheduleManager
 from core.recap_task import RecapTask
 from core.archive_enrichment import run_one_idle_enrichment
 from core.archive_summaries import run_one_tier2_step, tier2_settings
+from core.turns import TurnLock
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +42,14 @@ HEARTBEAT_STATE_FILE = "heartbeat_state.json"
 # still gets an occasional heartbeat instead of drifting off to days.
 TAPER_MAX_DOUBLINGS = 5            # 30 min interval -> at most 16 h
 TAPER_MAX_SECONDS = 24 * 3600
+
+
+def _text(text: str | None) -> dict | None:
+    return {"type": "text", "text": text} if text and text.strip() else None
+
+
+def _tools(names: list[str]) -> dict | None:
+    return {"type": "tools", "names": list(dict.fromkeys(names))} if names else None
 
 
 class PulseEngine:
@@ -60,6 +70,12 @@ class PulseEngine:
         self.skill_registry = skill_registry
         self.db = config.get("_db")
         self.runtime_status = config.get("_runtime_status")
+
+        # What the human sees, for the app (core/chat_log.py)
+        self.chat_log = None
+        if self.db:
+            self.chat_log = ChatLog(self.db, config.get("_persona_name"))
+            self.chat_log.backfill()
 
         # Initialize core components
         model_config = config.get("model", {})
@@ -550,6 +566,13 @@ class PulseEngine:
         """True when away mode has paused automatic heartbeats until the human writes."""
         return self._away_interval() is None
 
+    def turn(self) -> TurnLock:
+        """Hold this (async with) around anything that talks to the model and
+        changes the conversation, including delivering what its skills queued."""
+        if "_turn_lock" not in self.__dict__:
+            self._turn_lock = TurnLock()
+        return self._turn_lock
+
     async def run_heartbeat_tick(self, manual: bool = False):
         """Run one heartbeat and do the bookkeeping around it.
 
@@ -563,25 +586,30 @@ class PulseEngine:
             raise RuntimeError("A heartbeat is already running.")
         self._heartbeat_in_progress = True
         try:
-            if manual:
-                self._human_is_back()
-            self._mark_activity()  # reset so the loop doesn't fire again meanwhile
-            response = await self._do_heartbeat(manual=manual)
-            self._last_tick_at = datetime.now(timezone.utc).isoformat()
-            self._last_tick_action = response.action if response else "skipped"
-            self._last_tick_summary = (response.message or "")[:120] if response else None
-            if not manual and not self._heartbeat_skipped:
-                self._unanswered_heartbeats += 1
-                self._save_heartbeat_state()
-                if self.away_mode != "always":
-                    logger.info(f"Unanswered heartbeats: {self._unanswered_heartbeats} (away mode: {self.away_mode})")
-            self.interval = self._roll_heartbeat_interval()
-            self._update_next_heartbeat_target()
-            if self.heartbeat_waiting_for_human():
-                logger.info("Away mode 'once': no more heartbeats until the human writes.")
-            return response
+            async with self.turn():
+                return await self._heartbeat_turn(manual)
         finally:
             self._heartbeat_in_progress = False
+
+    async def _heartbeat_turn(self, manual: bool):
+        """The body of run_heartbeat_tick, once it's this turn's go."""
+        if manual:
+            self._human_is_back()
+        self._mark_activity()  # reset so the loop doesn't fire again meanwhile
+        response = await self._do_heartbeat(manual=manual)
+        self._last_tick_at = datetime.now(timezone.utc).isoformat()
+        self._last_tick_action = response.action if response else "skipped"
+        self._last_tick_summary = (response.message or "")[:120] if response else None
+        if not manual and not self._heartbeat_skipped:
+            self._unanswered_heartbeats += 1
+            self._save_heartbeat_state()
+            if self.away_mode != "always":
+                logger.info(f"Unanswered heartbeats: {self._unanswered_heartbeats} (away mode: {self.away_mode})")
+        self.interval = self._roll_heartbeat_interval()
+        self._update_next_heartbeat_target()
+        if self.heartbeat_waiting_for_human():
+            logger.info("Away mode 'once': no more heartbeats until the human writes.")
+        return response
 
     def _iso_from_timestamp(self, timestamp: float | None) -> str | None:
         if not timestamp:
@@ -1058,6 +1086,33 @@ class PulseEngine:
 
         return "\n".join(parts) if parts else None
 
+    def _pending_parts(self) -> list[dict]:
+        """What skills have queued for the human, as chat log parts."""
+        if not self.skill_registry:
+            return []
+
+        def queued(skill: str, attr: str) -> list:
+            return list(getattr(self.skill_registry.get_skill(skill), attr, None) or [])
+
+        parts = [{"type": "voice", "text": text} for _path, text in queued("tts", "pending_voices")]
+        sources = queued("web_search", "pending_sources")
+        if sources:
+            parts.append({"type": "sources", "items": [{"title": s["title"], "url": s["url"]} for s in sources]})
+        parts += [{"type": "image", "url": url} for url in queued("web_search", "pending_images")]
+        for skill in ("paint", "garden"):
+            parts += [{"type": "image", "file": Path(str(p)).name, "from": skill}
+                      for p in queued(skill, "pending_images")]
+        parts += [{"type": "sticker", "id": s} for s in queued("sticker", "pending_stickers")]
+        parts += [{"type": "draft", "title": f["title"], "version": f["number"]}
+                  for f in queued("documents", "pending_files")]
+        return parts
+
+    def _log_event(self, author: str, origin: str, parts: list[dict | None]) -> None:
+        """Add to the chat log, if there is one. A lone tool list isn't a message."""
+        log = getattr(self, "chat_log", None)
+        if log and any(p and p["type"] != "tools" for p in parts):
+            log.add(author, origin, parts)
+
     @staticmethod
     def _normalize_for_repeat(text: str) -> str:
         text = re.sub(r"^\s*\[(?:Heartbeat|Scheduled reminder)\]\s*", "", text or "")
@@ -1115,12 +1170,17 @@ class PulseEngine:
 
     def _save_heartbeat_to_history(self, voice_text: str | None,
                                    response: PulseResponse | None,
-                                   prefix: str = "[Heartbeat] ") -> list[int]:
+                                   prefix: str = "[Heartbeat] ",
+                                   shown: list[dict] | None = None) -> list[int]:
         """Save what the companion said during a heartbeat/task to conversation history.
 
         Without this, the companion forgets what it said aloud (or as a
-        notification) and repeats itself on the next tick.
+        notification) and repeats itself on the next tick. shown is what its
+        skills sent (_pending_parts, taken before the queues were flushed).
         """
+        said = response.message if response and response.action == "notify" else ""
+        self._log_event("companion", "heartbeat" if prefix == "[Heartbeat] " else "reminder",
+                        (shown or []) + [_text(said)])
         parts = []
         if voice_text:
             parts.append(voice_text)
@@ -1136,18 +1196,20 @@ class PulseEngine:
         })
         return self.context.save_conversation(history)
 
-    def _save_dev_tick_to_history(self, summary: str) -> list[int]:
+    async def _save_dev_tick_to_history(self, summary: str) -> list[int]:
         """Save a dev tick outcome so the companion can see its own background work."""
         summary = (summary or "").strip()
         if not summary:
             return []
 
-        history = self.context._load_conversation()
-        history.append({
-            "role": "assistant",
-            "content": f"[Dev tick]\n{summary}",
-        })
-        return self.context.save_conversation(history)
+        async with self.turn():
+            history = self.context._load_conversation()
+            history.append({
+                "role": "assistant",
+                "content": f"[Dev tick]\n{summary}",
+            })
+            self._log_event("companion", "dev_tick", [_text(summary)])
+            return self.context.save_conversation(history)
 
     @staticmethod
     def _heartbeat_continuity_note(response: PulseResponse | None,
@@ -1318,6 +1380,17 @@ class PulseEngine:
             it (gated on per-persona model.show_reasoning config).
             Text is None if LLM unavailable.
         """
+        # Count as activity on arrival, even if a heartbeat is still finishing
+        self._mark_activity()
+        self._last_conversation_at = time.time()
+        async with self.turn():
+            return await self._message_turn(message, source, image_url, channel_message_id)
+
+    async def _message_turn(self, message: str, source: str, image_url: str | None,
+                            channel_message_id: int | None) -> tuple[str, list[str], str, list[int]]:
+        """The body of handle_message, once it's this turn's go."""
+        self._log_event("user", source, [{"type": "image"} if image_url else None, _text(message)])
+
         # Reset heartbeat timer — conversation is active, re-roll interval
         self.interval = self._roll_heartbeat_interval()
         self._human_is_back()
@@ -1332,7 +1405,9 @@ class PulseEngine:
         if timeout_state and timeout_state.get("type") == "hard":
             # Hard timeout — block completely, don't even touch the LLM
             logger.info("Blocked by active hard timeout.")
-            return self._format_timeout_message(timeout_state, is_new=False), [], "", []
+            notice = self._format_timeout_message(timeout_state, is_new=False)
+            self._log_event("system", source, [_text(notice)])
+            return notice, [], "", []
 
         # is_available() is a sync HTTP call — run in thread to not block
         available = await asyncio.to_thread(self.llm.is_available)
@@ -1421,6 +1496,8 @@ class PulseEngine:
             history_reply = f"{skill_text}\n{reply}"
         else:
             history_reply = reply or skill_text
+
+        self._log_event("companion", source, self._pending_parts() + [_text(reply), _tools(tools_used)])
 
         # Persist the user's message to history even when there's no reply to
         # store. Otherwise an empty reply (e.g. wake-up housekeeping) silently
@@ -1581,50 +1658,56 @@ class PulseEngine:
         tools = self._available_tools()
 
         for task in due_tasks:
-            logger.info(f"Executing due task: {task['task']}")
-            messages = self.context.build_task_prompt(task, has_tools=bool(tools))
-
-            response = None
-            tg_msg_id = None
-            tools_used = []
-            if tools:
-                self._log_tool_payload_breakdown("scheduled_task", tools)
-                tool_mode, tool_budget = self._resolve_tool_loop_params()
-                text, tools_used = await asyncio.to_thread(
-                    self.llm.chat_with_tools, messages, tools, self.skill_registry,
-                    max_rounds=tool_budget, loop_mode=tool_mode, autonomous=True
-                )
-                if tools_used:
-                    logger.info(f"Task tools used: {', '.join(tools_used)}")
-                if text:
-                    response = PulseResponse.from_llm_output(text)
-                    tg_msg_id = await self._dispatch(response, queue_on_failure=True)
-            else:
-                response = await asyncio.to_thread(self.llm.chat, messages)
-                if response:
-                    tg_msg_id = await self._dispatch(response, queue_on_failure=True)
-            if response and response.parse_failed:
-                await self._report_parse_failure("task", tools_used)
-            elif response is None:
-                await self._report_llm_failure("task")
-
-            # Capture voice text BEFORE flushing (flush clears the queue)
-            voice_text = self._capture_pending_skill_text()
-
-            # Flush pending voices/images so they don't leak into the next
-            # user message (same issue as heartbeats — speak tool queues audio
-            # but _dispatch only sends text)
-            await self._flush_pending_skill_output()
-
-            # Log the notification + voice into conversation history so the
-            # companion remembers what it said
-            db_ids = self._save_heartbeat_to_history(voice_text, response, prefix="[Scheduled reminder] ")
-            if tg_msg_id and db_ids:
-                self.db.update_message_channel_id(db_ids[-1], tg_msg_id)
-
-            self.scheduler.mark_completed(task["id"])
+            async with self.turn():
+                await self._run_due_task(task, tools)
 
         return True
+
+    async def _run_due_task(self, task: dict, tools: list) -> None:
+        """Run one due reminder or recurring task."""
+        logger.info(f"Executing due task: {task['task']}")
+        messages = self.context.build_task_prompt(task, has_tools=bool(tools))
+
+        response = None
+        tg_msg_id = None
+        tools_used = []
+        if tools:
+            self._log_tool_payload_breakdown("scheduled_task", tools)
+            tool_mode, tool_budget = self._resolve_tool_loop_params()
+            text, tools_used = await asyncio.to_thread(
+                self.llm.chat_with_tools, messages, tools, self.skill_registry,
+                max_rounds=tool_budget, loop_mode=tool_mode, autonomous=True
+            )
+            if tools_used:
+                logger.info(f"Task tools used: {', '.join(tools_used)}")
+            if text:
+                response = PulseResponse.from_llm_output(text)
+                tg_msg_id = await self._dispatch(response, queue_on_failure=True)
+        else:
+            response = await asyncio.to_thread(self.llm.chat, messages)
+            if response:
+                tg_msg_id = await self._dispatch(response, queue_on_failure=True)
+        if response and response.parse_failed:
+            await self._report_parse_failure("task", tools_used)
+        elif response is None:
+            await self._report_llm_failure("task")
+
+        # Capture voice text BEFORE flushing (flush clears the queue)
+        voice_text = self._capture_pending_skill_text()
+        shown = self._pending_parts()
+
+        # Flush pending voices/images so they don't leak into the next
+        # user message (same issue as heartbeats — speak tool queues audio
+        # but _dispatch only sends text)
+        await self._flush_pending_skill_output()
+
+        # Log the notification + voice into conversation history so the
+        # companion remembers what it said
+        db_ids = self._save_heartbeat_to_history(voice_text, response, prefix="[Scheduled reminder] ", shown=shown)
+        if tg_msg_id and db_ids:
+            self.db.update_message_channel_id(db_ids[-1], tg_msg_id)
+
+        self.scheduler.mark_completed(task["id"])
 
     async def _send_heartbeat_debug(self, response, tools_used, elapsed_secs):
         """Send compact heartbeat outcome diagnostics to Telegram."""
@@ -1719,6 +1802,7 @@ class PulseEngine:
 
             # Capture voice text BEFORE flushing (flush clears the queue)
             voice_text = self._capture_pending_skill_text()
+            shown = self._pending_parts()
 
             if text:
                 response = PulseResponse.from_llm_output(text)
@@ -1749,7 +1833,7 @@ class PulseEngine:
 
             # Save voice (and notification text) to conversation history so the
             # companion remembers what it said — prevents repeating itself
-            db_ids = self._save_heartbeat_to_history(voice_text, response)
+            db_ids = self._save_heartbeat_to_history(voice_text, response, shown=shown)
             if tg_msg_id and db_ids:
                 self.db.update_message_channel_id(db_ids[-1], tg_msg_id)
         else:
@@ -1808,14 +1892,14 @@ class PulseEngine:
 
         available = await asyncio.to_thread(self.llm.is_available)
         if not available:
-            self._save_dev_tick_to_history(dev_tick_unavailable_summary)
+            await self._save_dev_tick_to_history(dev_tick_unavailable_summary)
             logger.warning("LLM server not available — skipping dev tick.")
             return
 
         # Only use dev tools during dev ticks (not the full skill registry)
         dev_skill = self.skill_registry.get_skill("dev") if self.skill_registry else None
         if not dev_skill:
-            self._save_dev_tick_to_history(
+            await self._save_dev_tick_to_history(
                 "I tried to run an autonomous dev tick, but the dev skill was not available."
             )
             logger.warning("Dev skill not available — skipping dev tick.")
@@ -1831,7 +1915,7 @@ class PulseEngine:
                 capture_output=True, text=True, cwd=self._pulse_root
             )
             if status.stdout.strip():
-                self._save_dev_tick_to_history(
+                await self._save_dev_tick_to_history(
                     "I tried to run an autonomous dev tick, but skipped because "
                     "there were uncommitted changes in skills/ or persona.json."
                 )
@@ -1845,7 +1929,7 @@ class PulseEngine:
             logger.info(f"Created dev branch: {branch_name}")
         except subprocess.CalledProcessError as e:
             logger.error(f"Failed to create dev branch: {e}")
-            self._save_dev_tick_to_history(
+            await self._save_dev_tick_to_history(
                 f"I tried to run an autonomous dev tick, but could not create branch `{branch_name}`."
             )
             return
@@ -1925,7 +2009,7 @@ class PulseEngine:
                 if toast:
                     await toast.send(f"Dev tick: {len(all_changed)} file(s) on {branch_name}")
 
-                db_ids = self._save_dev_tick_to_history(summary)
+                db_ids = await self._save_dev_tick_to_history(summary)
                 if tg_msg_id and db_ids and self.db:
                     self.db.update_message_channel_id(db_ids[-1], tg_msg_id)
                 self._log_action("dev_tick", tools_used, f"branch: {branch_name}, files: {len(all_changed)}")
@@ -1937,12 +2021,12 @@ class PulseEngine:
                 )
                 if text:
                     summary += f"\n\nMy notes: {text}"
-                self._save_dev_tick_to_history(summary)
+                await self._save_dev_tick_to_history(summary)
                 self._log_action("dev_tick_noop", tools_used, "no changes")
 
         except Exception as e:
             logger.error(f"Dev tick failed: {e}", exc_info=True)
-            self._save_dev_tick_to_history(
+            await self._save_dev_tick_to_history(
                 f"I ran an autonomous dev tick, but it failed: {str(e)[:200]}"
             )
             self._log_action("dev_tick_error", summary=str(e)[:120])
@@ -2078,7 +2162,7 @@ class PulseEngine:
                 await self._run_idle_enrichment_once(silence)
                 silence = time.time() - self._last_activity
                 due = self._away_interval()
-                if due is not None and silence >= due and not self._heartbeat_in_progress:
+                if due is not None and silence >= due and not self.turn().busy:
                     await self.run_heartbeat_tick()
 
                 # Dev tick — scheduled time or interval
