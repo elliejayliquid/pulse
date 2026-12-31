@@ -1446,37 +1446,10 @@ class PulseEngine:
                          for m in history)
         if total_chars > max_chars:
             logger.info(f"Conversation at ~{int(total_chars / (conv_budget_tokens * 4) * 100)}% of budget — summarizing...")
-            summary = await self._summarize_conversation(history)
-            if summary:
-                # Archive the full conversation before it's replaced by the summary
-                try:
-                    self.context.archive_conversation(history, summary=summary)
-                except Exception as e:
-                    logger.warning(f"Conversation archive failed (non-fatal): {e}")
-                # Save to persistent memory for cross-session continuity
-                try:
-                    self.context.save_to_memory(summary)
-                except Exception as e:
-                    logger.warning(f"Memory persistence failed (non-fatal): {e}")
-                # Keep the last N exchanges so the companion doesn't lose the
-                # most recent context right after summarization. Configurable
-                # via context_budget.recent_tail_exchanges (default: 2 exchanges
-                # = 4 messages). Verbose companions may want a larger tail.
-                tail_exchanges = self.config.get("context_budget", {}).get(
-                    "recent_tail_exchanges", 2
-                )
-                tail_messages = max(2, tail_exchanges * 2)
-                recent_tail = history[-tail_messages:]
-                history = [{"role": "user", "content": f"[Context] Previous conversation summary: {summary}"},
-                           {"role": "assistant", "content": "Got it, I remember. Let's continue."}
-                ] + recent_tail
-            else:
-                # Summarization failed — trim history to prevent unbounded growth
-                logger.warning("Summarization failed — trimming conversation to last 10 messages.")
-                history = history[-10:]
+            history = await self._compress_history(history, total_chars, conv_budget_tokens * 4)
 
         new_db_ids = self.context.save_conversation(history)
-        # Even after summarization clear-and-reinsert, the user message and
+        # Even after summarization starts a new session, the user message and
         # assistant reply are preserved at the end of `recent_tail`, so index -2 
         # correctly points to the newly inserted user message row.
         if channel_message_id and len(new_db_ids) >= 2:
@@ -1485,6 +1458,50 @@ class PulseEngine:
         log_reply = reply or skill_text or "(voice-only)"
         logger.info(f"Replied to {source}: {log_reply[:50]}...")
         return reply, tools_used, reasoning, new_db_ids
+
+    async def _compress_history(self, history: list[dict], total_chars: int,
+                                budget_chars: int) -> list[dict]:
+        """Summarize a long conversation and return the history to carry on with.
+
+        Never loses messages: history is only shortened once its session has
+        been archived. If the summary fails, everything stays as it is and the
+        next message tries again (the prompt builder trims to budget by itself).
+        """
+        summary = await self._summarize_conversation(history)
+        if not summary and total_chars <= budget_chars * 2:
+            logger.warning("Summarization failed — keeping the full conversation, will retry next message.")
+            return history
+
+        # Archive the full conversation before it's replaced by the summary
+        try:
+            self.context.archive_conversation(history, summary=summary or "")
+        except Exception as e:
+            logger.warning(f"Conversation archive failed — keeping the full conversation: {e}")
+            return history
+
+        if not summary:
+            # Failing for a long time: start a fresh session so the history
+            # (and the summarizer's input) can't grow without limit.
+            logger.warning("Summarization keeps failing — archived without a summary, keeping last 10 messages.")
+            return history[-10:]
+
+        # Save to persistent memory for cross-session continuity
+        try:
+            self.context.save_to_memory(summary)
+        except Exception as e:
+            logger.warning(f"Memory persistence failed (non-fatal): {e}")
+        # Keep the last N exchanges so the companion doesn't lose the
+        # most recent context right after summarization. Configurable
+        # via context_budget.recent_tail_exchanges (default: 2 exchanges
+        # = 4 messages). Verbose companions may want a larger tail.
+        tail_exchanges = self.config.get("context_budget", {}).get(
+            "recent_tail_exchanges", 2
+        )
+        tail_messages = max(2, tail_exchanges * 2)
+        return [
+            {"role": "user", "content": f"[Context] Previous conversation summary: {summary}"},
+            {"role": "assistant", "content": "Got it, I remember. Let's continue."},
+        ] + history[-tail_messages:]
 
     async def _summarize_conversation(self, history: list[dict]) -> str:
         """Summarize the conversation so far (for context compression)."""
